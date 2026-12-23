@@ -41,6 +41,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: PATH="$PWD/target/debug:$PATH" bash tests/xctest.sh target/debug/agent-test-results
       - run: tests/package.sh "${{ matrix.host }}"
+      - run: sh tests/install.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: native-${{ matrix.host }}

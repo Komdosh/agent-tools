@@ -8,11 +8,19 @@
 
 Agent Tools is a set of 11 Rust commands for agents that can run a shell. Inspect a checkout, find failed tests, check what actually shipped and coordinate work across sessions. Runs locally on macOS and Linux, without an API key or a background service.
 
-[Install binaries](INSTALL.md) · [Run the demo](#try-it) · [Browse commands](#choose-a-command) · [Reproduce benchmarks](docs/benchmarks.md) · [Contribute](CONTRIBUTING.md)
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | sh
+```
+
+The [installer](install.sh) downloads the latest stable release for macOS or glibc Linux (ARM64 or x86-64), verifies SHA-256 and links the commands into `~/.local/bin`. No sudo or shell configuration changes. Existing commands are preserved.
+
+[Verify manually or choose a prefix](INSTALL.md) · [Browse commands](#choose-a-command) · [Benchmarks](docs/benchmarks.md) · [Contribute](CONTRIBUTING.md)
 
 ## Try it
 
-[Download a verified release](INSTALL.md) for Apple Silicon, Intel Mac, Linux ARM64 or Linux x86-64. Keep the binaries together. From the extracted directory, run this example in Bash.
+Run this in Bash after the default installation. For a custom installation, substitute your binary directory for `$HOME/.local/bin`.
 
 ```bash
 (
@@ -26,7 +34,7 @@ Agent Tools is a set of 11 Rust commands for agents that can run a shell. Inspec
 </testsuite>
 XML
   rc=0
-  ./agent-test-results --input "$report" --brief || rc=$?
+  "$HOME/.local/bin/agent-test-results" --input "$report" --brief || rc=$?
   printf 'agent-test-results exit %s\n' "$rc" >&2
   test "$rc" -eq 1
 )

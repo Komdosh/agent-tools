@@ -1,4 +1,29 @@
-# Install a verified archive
+# Install Agent Tools
+
+## One-line install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | sh
+```
+
+This runs the [installer on main](https://github.com/Komdosh/agent-tools/blob/main/install.sh) as your current user. It needs curl, tar with gzip support, standard Unix tools and either sha256sum or shasum. It selects the latest stable GitHub release for macOS or glibc Linux on ARM64 or x86-64. It checks the archive against the same release's SHA256SUMS and runs each binary with `--version`. For independent provenance verification, use the manual instructions below instead.
+
+The default prefix is `$HOME/.local`. Binaries and notices stay together under `share/agent-tools/releases/<tag>`. The installer creates links in `bin` and leaves shell startup files alone. If needed, add the directory for your current shell.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+agent-doctor --task search --compact
+```
+
+Repeating the same installation reuses matching binaries. A conflicting command stops installation. To try a newer release alongside existing tools, choose a fresh absolute prefix.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | AGENT_TOOLS_PREFIX="$HOME/agent-tools-preview" sh
+```
+
+To remove an installation, unlink only the commands that point into that release. Keep the versioned directory until all sessions that use it have finished.
+
+## Install a verified archive
 
 Pick the matching Rust host name for your machine. Linux packages use glibc.
 Use a fresh directory. Set VERSION and HOST to the version and architecture you want.
