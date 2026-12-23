@@ -29,8 +29,38 @@ fn fixtures() -> [Value; 4] {
     ]
 }
 fn run(inputs: &[Value; 4], code: i32) -> Value {
+    let full = invoke(inputs, code, false);
+    let brief = invoke(inputs, code, true);
+    assert_eq!(
+        brief.get("warnings").cloned().unwrap_or_else(|| json!([])),
+        full["warnings"]
+    );
+    if let Some(items) = full["data"]["requirements"].as_array() {
+        assert_eq!(brief["requirements"].as_array().unwrap().len(), items.len());
+        for (i, r) in items.iter().enumerate() {
+            let row = &brief["requirements"][i];
+            for key in ["id", "status", "not_applicable"] {
+                assert_eq!(row[key], r[key]);
+            }
+            for c in r["checks"].as_array().unwrap() {
+                let key = c["check"].as_str().unwrap();
+                let expected = if c["status"] == "pass" {
+                    json!("pass")
+                } else {
+                    json!([c["status"], c["reason"]])
+                };
+                assert_eq!(row["checks"][key], expected);
+            }
+        }
+    }
+    full
+}
+fn invoke(inputs: &[Value; 4], code: i32, brief: bool) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-evidence"));
+    if brief {
+        cmd.arg("--brief");
+    }
     for (flag, v) in ["requirements", "context", "tests", "observations"]
         .into_iter()
         .zip(inputs)
@@ -48,8 +78,12 @@ fn run(inputs: &[Value; 4], code: i32) -> Value {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(code), "{result}");
-    assert_eq!(result["schema_version"], 1);
-    assert_eq!(result["tool"], "agent-evidence");
+    if brief {
+        assert!(out.stderr.is_empty())
+    } else {
+        assert_eq!(result["schema_version"], 1);
+        assert_eq!(result["tool"], "agent-evidence");
+    }
     assert_eq!(
         result["status"],
         ["pass", "fail", "invalid", "incomplete"][code as usize]
@@ -194,4 +228,30 @@ fn malformed_pass_cannot_prove_a_claim() {
     f[2]["data"]["failed"] = json!(1);
     f[2]["data"]["passed"] = json!(0);
     assert_eq!(run(&f, 2)["data"]["requirements"][0]["status"], "fail");
+}
+
+#[test]
+fn last_observation_survives_in_both_formats() {
+    let mut f = fixtures();
+    let records = f[3]["observations"].as_array_mut().unwrap();
+    for index in records.len()..512 {
+        let mut probe = records[4].clone();
+        probe["source"] = json!(format!("probe-{index}"));
+        records.push(probe);
+    }
+    records[511]["present"] = json!(false);
+    let full = run(&f, 2);
+    let last = &full["sources"][513];
+    assert_eq!(last["index"], 511);
+    assert_eq!(last["status"], "fail");
+    assert_eq!(last["digest"], f[0]["digest"]);
+    assert_eq!(last["revision"], f[0]["revision"]);
+    assert_eq!(
+        full["data"]["requirements"][1]["checks"][0]["sources"][507],
+        513
+    );
+    let brief = invoke(&f, 2, true);
+    assert_eq!(brief["observations"]["511"], json!(["http", "fail"]));
+    assert_eq!(brief["warnings"], full["warnings"]);
+    assert_eq!(brief["requirements"][1]["status"], "fail");
 }

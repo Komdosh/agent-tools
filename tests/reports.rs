@@ -1,15 +1,49 @@
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 fn run(dir: &Path, args: &[&str], code: i32) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-test-results"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-test-results"));
+    cmd.current_dir(dir).args(args);
+    let out = cmd.output().unwrap();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(code), "{result}");
     for data in [&out.stdout, &out.stderr] {
         assert!(!String::from_utf8_lossy(data).contains("PRIVATE"))
+    }
+    let short = cmd.arg("--brief").output().unwrap();
+    assert_eq!(out.status, short.status);
+    assert!(short.stderr.is_empty());
+    let brief: Value = serde_json::from_slice(&short.stdout).unwrap();
+    assert_eq!(brief["status"], result["status"]);
+    assert_eq!(
+        brief
+            .get("warnings")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+        result["warnings"]
+    );
+    assert!(!String::from_utf8_lossy(&short.stdout).contains("PRIVATE"));
+    for k in [
+        "total",
+        "passed",
+        "failed",
+        "skipped",
+        "omitted",
+        "provenance",
+    ] {
+        assert_eq!(brief[k], result["data"][k]);
+    }
+    if let Some(items) = result["data"]["failures"].as_array() {
+        assert_eq!(
+            brief["failures"].as_array().map_or(0, Vec::len),
+            items.len()
+        );
+        for (i, item) in items.iter().enumerate() {
+            for (key, value) in item.as_object().unwrap() {
+                if value != "" {
+                    assert_eq!(brief["failures"][i][key], *value);
+                }
+            }
+        }
     }
     result
 }
@@ -193,4 +227,28 @@ fn suite_and_case_outcomes() {
             assert_eq!(data["failures"][0]["name"], "bad");
         }
     }
+}
+
+#[test]
+fn nested_suites_keep_identity_and_traversal_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = r#"<testsuites tests="4" failures="2">
+        <testsuite name="outer" tests="3">
+            <testcase name="first"/>
+            <testsuite name="inner"><testcase name="first"><failure/></testcase></testsuite>
+            <!-- resume the parent suite -->
+            <testcase name="last" status="Failed"/>
+        </testsuite>
+        <testsuite name="outer"><testcase name="first"/></testsuite>
+    </testsuites>"#;
+    fs::write(dir.path().join("cases.xml"), xml).unwrap();
+    let result = run(dir.path(), &["--input", "cases.xml"], 1);
+    let failures = &result["data"]["failures"];
+    assert_eq!(failures[0]["suite"], "inner");
+    assert_eq!(failures[1]["suite"], "outer");
+    assert_eq!(failures[1]["name"], "last");
+    assert_eq!(
+        result["warnings"],
+        serde_json::json!(["source 1: duplicate case identity"])
+    );
 }

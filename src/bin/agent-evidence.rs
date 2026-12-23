@@ -145,6 +145,26 @@ impl Plan {
             })
     }
 }
+// Field order preserves the sorted keys in the v1 JSON output.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Source<'a> {
+    Input {
+        input: &'static str,
+    },
+    Observation {
+        at: &'a str,
+        check: &'static str,
+        digest: Option<&'a str>,
+        index: usize,
+        input: &'static str,
+        revision: &'a str,
+        run_id: &'a str,
+        source: &'a str,
+        status: &'static str,
+        target: &'a str,
+    },
+}
 #[derive(Default)]
 struct Evidence {
     sources: Vec<usize>,
@@ -373,7 +393,7 @@ fn main() {
     let mut warnings = vec![];
     let mut bad = false;
     let mut checks = BTreeMap::<&str, Evidence>::new();
-    let mut sources = vec![json!({"input":"context"}), json!({"input":"tests"})];
+
     let mut test_bad = false;
     let result = match load::<Envelope<Tests>>(&files, flags[2]) {
         Some(t) => tests(&p, &t, &mut test_bad),
@@ -419,6 +439,11 @@ fn main() {
             vec![]
         }
     };
+    let brief = agent_tools::brief();
+    let mut issues = BTreeMap::new();
+    let mut sources = Vec::with_capacity(if brief { 2 } else { records.len() + 2 });
+    sources.push(Source::Input { input: "context" });
+    sources.push(Source::Input { input: "tests" });
     let mut seen = BTreeSet::new();
     let mut artifact = None;
     let mut artifact_conflict = false;
@@ -447,7 +472,7 @@ fn main() {
         let digest = match &o.fact {
             Fact::Artifact { digest }
             | Fact::Deployment { digest, .. }
-            | Fact::Http { digest, .. } => Some(digest),
+            | Fact::Http { digest, .. } => Some(digest.as_str()),
             _ => None,
         };
         let status = match result {
@@ -455,10 +480,24 @@ fn main() {
             Ok(false) => "fail",
             Err(reason) => reason,
         };
-        sources.push(json!({
-            "input":"observations","index":i,"check":kind,"source":o.source,"at":o.at,
-            "run_id":o.run_id,"target":o.target,"revision":o.revision,"digest":digest,"status":status
-        }));
+        if brief {
+            if status != "pass" {
+                issues.insert(i, (kind, status));
+            }
+        } else {
+            sources.push(Source::Observation {
+                input: "observations",
+                index: i,
+                check: kind,
+                source: &o.source,
+                at: &o.at,
+                run_id: &o.run_id,
+                target: &o.target,
+                revision: &o.revision,
+                digest,
+                status,
+            });
+        }
     }
     if artifact_conflict {
         let evidence = checks.entry("artifact").or_default();
@@ -474,10 +513,14 @@ fn main() {
     }
     let mut failed = false;
     let mut incomplete = false;
-    let mut requirements = vec![];
+    let mut requirements = Vec::with_capacity(p.requirements.len());
     p.requirements.sort_by(|a, b| a.id.cmp(&b.id));
     for c in p.requirements {
-        let mut details = vec![];
+        let mut details = if brief {
+            json!({})
+        } else {
+            Value::Array(Vec::with_capacity(c.checks.len()))
+        };
         let mut negative = false;
         let mut missing = !context_ok;
         for k in CHECKS {
@@ -487,9 +530,17 @@ fn main() {
             let e = checks.entry(k).or_default();
             negative |= e.failed;
             missing |= !e.passed;
-            details.push(
-                json!({"check":k,"status":e.status(),"reason":e.reason(k),"sources":e.sources}),
-            );
+            if brief {
+                details[k] = if e.status() == "pass" {
+                    json!("pass")
+                } else {
+                    json!([e.status(), e.reason(k)])
+                };
+            } else {
+                details.as_array_mut().unwrap().push(
+                    json!({"check":k,"status":e.status(),"reason":e.reason(k),"sources":e.sources}),
+                );
+            }
         }
         let status = if c.not_applicable.is_some() {
             "not_applicable"
@@ -502,7 +553,15 @@ fn main() {
         } else {
             "pass"
         };
-        requirements.push(json!({"id":c.id,"text":c.text,"status":status,"checks":details,"not_applicable":c.not_applicable}));
+        let mut requirement = json!({"id":c.id,"status":status});
+        if !brief {
+            requirement["text"] = Value::String(c.text);
+        }
+        if !brief || c.not_applicable.is_some() {
+            requirement["not_applicable"] = json!(c.not_applicable);
+        }
+        requirement["checks"] = details;
+        requirements.push(requirement);
     }
     let code = if bad {
         2
@@ -513,11 +572,13 @@ fn main() {
     } else {
         0
     };
-    emit(
-        TOOL,
-        code,
-        json!({"requirements":requirements}),
-        warnings,
-        Value::Array(sources),
-    )
+    let mut data = json!({});
+    if brief {
+        data["observed"] = json!(records.len());
+        if !issues.is_empty() {
+            data["observations"] = json!(issues);
+        }
+    }
+    data["requirements"] = Value::Array(requirements);
+    emit(TOOL, code, data, warnings, sources)
 }

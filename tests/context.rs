@@ -35,22 +35,39 @@ fn commit(dir: &Path, text: &str) {
 }
 
 fn inspect(dir: &Path, tools: &str, code: i32) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-context"))
-        .arg("--path")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-context"));
+    cmd.arg("--path")
         .arg(dir)
         .env(
             "PATH",
             format!("{}:{}", dir.display(), env::var("PATH").unwrap()),
         )
         .env("GIT_DIR", "IGNORE_THIS")
-        .args(["--tools", tools])
-        .output()
-        .unwrap();
+        .args(["--tools", tools]);
+    let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{out:?}");
     for bytes in [&out.stdout, &out.stderr] {
         assert!(!String::from_utf8_lossy(bytes).contains("PRIVATE_MARKER"))
     }
-    serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].take()
+    let mut result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let short = cmd.arg("--brief").output().unwrap();
+    assert_eq!(out.status, short.status);
+    assert!(short.stderr.is_empty());
+    let brief: Value = serde_json::from_slice(&short.stdout).unwrap();
+    assert_eq!(brief["status"], result["status"]);
+    assert_eq!(
+        brief
+            .get("warnings")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+        result["warnings"]
+    );
+    for (key, value) in result["data"].as_object().unwrap() {
+        if *value != serde_json::json!([]) && *value != serde_json::json!({}) {
+            assert_eq!(brief[key], *value);
+        }
+    }
+    result["data"].take()
 }
 
 #[test]
@@ -75,6 +92,7 @@ fn discovery_and_missing_tools() {
     fs::create_dir(inner.join("sub/.git")).unwrap();
     let broken = inspect(&inner.join("sub"), "git", 3);
     assert!(broken["revision"].is_null());
+    assert!(broken.get("worktree").is_none());
 }
 
 #[test]
@@ -125,6 +143,19 @@ fn detached_linked_tree() {
     assert_eq!(tail[0]["path"], json!(dir.join("source/AGENTS.md")));
     assert_eq!(tail[1]["path"], json!(other.join("AGENTS.override.md")));
     assert_eq!(tail[1]["override"], true);
+
+    // Nonstandard commondir contents must still resolve through Git.
+    let admin = git(&other, &["rev-parse", "--absolute-git-dir"]);
+    fs::write(
+        Path::new(&admin).join("commondir"),
+        format!("{}/.git\n", main.display()),
+    )
+    .unwrap();
+    assert_eq!(inspect(&other, "git", 0), d);
+    fs::write(Path::new(&admin).join("commondir"), "missing\n").unwrap();
+    let broken = inspect(&other, "git", 3);
+    assert!(broken.get("worktree").is_none());
+    assert!(broken["revision"].is_null());
 }
 
 #[test]

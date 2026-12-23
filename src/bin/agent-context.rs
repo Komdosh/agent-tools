@@ -52,7 +52,7 @@ fn instructions(path: &Path, source: Option<&Path>) -> Vec<Value> {
 
 fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
     let marker = root.join(".git");
-    if marker.is_file() {
+    let admin = if marker.is_file() {
         // A linked worktree must point back here, even when using relative paths.
         let pointer = String::from_utf8(read_file(&marker)?).ok()?;
         let admin = root
@@ -63,7 +63,10 @@ fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
         if admin.join(backlink.trim_end()).canonicalize().ok()? != marker {
             return None;
         }
-    }
+        admin
+    } else {
+        marker
+    };
     let git = executable("git", root)?;
     let run = |argv: &[&str]| {
         capture(
@@ -104,15 +107,6 @@ fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
             return None;
         }
     }
-    let common = String::from_utf8(run(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-    ])?)
-    .ok()?;
-    let common = Path::new(common.strip_suffix('\n')?);
-    let linked = common != root.join(".git");
-    data["worktree"] = json!(if linked { "linked" } else { "primary" });
     let output = run(&[
         "status",
         "--porcelain=v2",
@@ -122,7 +116,28 @@ fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
         "--untracked-files=all",
         "--ignore-submodules=all",
         "--renames",
-    ])?;
+    ]);
+    // Standard worktrees already identify their common directory. Ask Git for unusual layouts.
+    let pointer = admin.join("commondir");
+    let common = if output.is_some() && !pointer.try_exists().ok()? {
+        admin
+    } else if output.is_some()
+        && read_file(&pointer).as_deref() == Some(b"../..\n")
+        && admin.parent()?.ends_with("worktrees")
+    {
+        admin.parent()?.parent()?.to_owned()
+    } else {
+        let path = String::from_utf8(run(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ])?)
+        .ok()?;
+        PathBuf::from(path.strip_suffix('\n')?)
+    };
+    let linked = common != root.join(".git");
+    data["worktree"] = json!(if linked { "linked" } else { "primary" });
+    let output = output?;
     let mut records = output.split(|b| *b == 0);
     let (mut staged, mut unstaged, mut untracked, mut conflicted) = (0, 0, 0, 0);
     let mut oid = None;
@@ -177,7 +192,7 @@ fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
     data["untracked"] = json!(untracked);
     data["conflicted"] = json!(conflicted);
     data["upstream"] = upstream;
-    Some(common.to_owned())
+    Some(common)
 }
 
 fn main() {
@@ -254,6 +269,13 @@ fn main() {
         .filter(|p| p.ends_with(".git") && *p != root.join(".git"))
         .and_then(Path::parent);
     data["instructions"] = json!(instructions(&path, source));
+    if agent_tools::brief() {
+        data.as_object_mut().unwrap().retain(|k, v| {
+            !(v.is_null() && k != "revision"
+                || v.as_array().is_some_and(Vec::is_empty)
+                || v.as_object().is_some_and(serde_json::Map::is_empty))
+        });
+    }
     emit(
         TOOL,
         if warnings.is_empty() { 0 } else { 3 },

@@ -17,6 +17,16 @@ fn interface() {
                 env!("CARGO_PKG_VERSION")
             }));
         }
+        let duplicate = Command::new(tool)
+            .args(["--brief", "--brief"])
+            .output()
+            .unwrap();
+        assert_eq!(duplicate.status.code(), Some(2));
+        assert!(duplicate.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&duplicate.stdout).unwrap()["status"],
+            "invalid"
+        );
         let out = Command::new(tool).arg("--invalid-SECRET").output().unwrap();
         assert_eq!(out.status.code(), Some(2));
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

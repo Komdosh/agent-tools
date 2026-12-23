@@ -3,7 +3,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -138,30 +138,34 @@ impl Reports {
         if !matches!(root.tag_name().name(), "testsuite" | "testsuites") {
             return None;
         }
-        let mut seen = BTreeSet::new();
-        let mut totals = vec![[0usize; 5]; 1];
+        // Intern suite names once so a long shared label is never hashed per case.
+        let mut groups = HashMap::new();
+        let mut seen = HashSet::with_capacity((doc.descendants().len() / 2).min(65536));
+        let mut active = Vec::new();
         let mut stack = vec![(root, false)];
         while let Some((n, closing)) = stack.pop() {
             if !closing {
-                if suite(n) {
-                    stack.push((n, true))
+                if let Some(next) = n.next_sibling_element() {
+                    stack.push((next, false));
                 }
-                stack.extend(
-                    n.children()
-                        .rev()
-                        .filter(Node::is_element)
-                        .map(|child| (child, false)),
-                );
+                if suite(n) {
+                    stack.push((n, true));
+                }
+                if let Some(child) = n.first_element_child() {
+                    stack.push((child, false));
+                }
             }
             match closing {
                 false if suite(n) => {
-                    if totals.len() > 64 || (n != root && !suite(n.parent()?)) {
+                    if active.len() >= 64 || (n != root && !suite(n.parent()?)) {
                         return None;
                     }
-                    totals.push([0; 5]);
+                    let group = n.attribute("name").unwrap_or("");
+                    let next_id = groups.len();
+                    active.push((group, *groups.entry(group).or_insert(next_id), [0usize; 5]));
                 }
                 true if suite(n) => {
-                    let counts = totals.pop()?;
+                    let (_, _, counts) = active.pop()?;
                     let consistent = match self.declared_outcome(n) {
                         Some(0) => counts[0] > 0 && counts[1] + counts[2] == 0,
                         Some(1) => counts[1] + counts[2] > 0,
@@ -191,8 +195,10 @@ impl Reports {
                             self.reject("suite counts disagree with cases");
                         }
                     }
-                    for (sum, count) in totals.last_mut()?.iter_mut().zip(counts) {
-                        *sum += count
+                    if let Some((_, _, parent)) = active.last_mut() {
+                        for (sum, count) in parent.iter_mut().zip(counts) {
+                            *sum += count
+                        }
                     }
                 }
                 false if n.has_tag_name("testcase") => {
@@ -200,10 +206,10 @@ impl Reports {
                     if !suite(parent) {
                         return None;
                     }
-                    let group = parent.attribute("name").unwrap_or("");
+                    let &mut (group, group_id, ref mut counts) = active.last_mut()?;
                     let class = n.attribute("classname").unwrap_or("");
                     let name = n.attribute("name").filter(|s| !s.trim().is_empty())?;
-                    if !seen.insert((group, class, name)) {
+                    if !seen.insert((group_id, class, name)) {
                         self.warn("duplicate case identity")
                     }
                     let mut outcome = 0;
@@ -240,8 +246,10 @@ impl Reports {
                         outcome = result;
                         kind = tag;
                     }
-                    let declared = self.declared_outcome(n);
-                    if let Some(state) = declared {
+                    // A required name is already present, so a lone attribute cannot declare a result.
+                    if n.attributes().len() > 1
+                        && let Some(state) = self.declared_outcome(n)
+                    {
                         if outcome != 0 && outcome != state {
                             self.reject("conflicting case outcomes");
                         }
@@ -256,9 +264,9 @@ impl Reports {
                                 .is_some_and(|s| s.eq_ignore_ascii_case("disabled"))
                         })
                     {
-                        totals.last_mut()?[4] += 1;
+                        counts[4] += 1;
                     }
-                    totals.last_mut()?[outcome] += 1;
+                    counts[outcome] += 1;
                     self.record(outcome, group, class, name, n.range().start, kind);
                 }
                 false
@@ -494,11 +502,24 @@ fn main() {
     } else {
         0
     };
+    let mut data = json!({
+        "total":passed+failed+skipped, "passed":passed, "failed":failed, "skipped":skipped,
+        "omitted":failed-reports.failures.len(), "provenance":provenance
+    });
+    if brief() {
+        data["reports"] = json!(sources.len());
+        for case in &mut reports.failures {
+            case.as_object_mut().unwrap().retain(|_, value| value != "");
+        }
+    }
+    if !brief() || !reports.failures.is_empty() {
+        data["failures"] = Value::Array(reports.failures);
+    }
     emit(
         TOOL,
         code,
-        json!({"total":passed+failed+skipped,"passed":passed,"failed":failed,"skipped":skipped,"failures":reports.failures,"omitted":failed-reports.failures.len(),"provenance":provenance}),
+        data,
         reports.warnings.into_iter().collect(),
-        json!(sources),
+        sources,
     )
 }

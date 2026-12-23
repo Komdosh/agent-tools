@@ -9,6 +9,31 @@ Each reads local inputs and writes one compact JSON object. No model key or serv
 | What did the tests prove? | [agent-test-results](docs/reports.md) `--input reports --limit 5` | Counts, failure locations, missing inputs and run identity |
 | Which criteria still lack proof? | [agent-evidence](docs/evidence.md) `--requirements criteria.json --context context.json --tests tests.json --observations checks.json` | Each check, its sources and any mismatch |
 
+## Keep agent context small
+
+Use `--brief` when reading a decision. Leave it off when saving evidence or feeding another command.
+Both modes perform the same checks. A short answer contains the status and any warnings on stdout,
+so capture stdout even for nonzero exits. There is no duplicate stderr diagnostic in this mode.
+
+```sh
+agent-context --path . --tools git,cargo --brief
+agent-test-results --input reports --limit 5 --brief
+agent-evidence --requirements criteria.json --context context.json --tests tests.json --observations checks.json --brief
+```
+
+The short form is a display format. It omits the v1 envelope and repeated metadata.
+Keep the inputs stable and rerun without `--brief` for the full audit record.
+
+- Context keeps the root, full revision, Git state, counts, instruction candidates and requested tools. Empty lists, empty maps and absent branch or upstream are omitted.
+- Reports keep the counts, run binding, failure names and locators, and number omitted by your limit. `reports` counts source entries. Use full output for per-file SHA-256 values.
+- Evidence keeps every requirement ID, status, waiver reason and required check. A check is `"pass"` or a pair of status and reason. `observed` counts input records in the accepted list. `observations` maps non-passing records to check and outcome by zero-based input index. Invalid rows are identified in warnings. Full output includes the original requirement text, all passing source references and provenance.
+
+For example, one valid test run and a deployment of a different image give exit 3.
+
+```json
+{"observations":{"0":["deployment","digest mismatch"]},"observed":1,"requirements":[{"checks":{"deployment":["unverified","digest mismatch"],"tests":"pass"},"id":"AC","status":"unverified"}],"status":"incomplete"}
+```
+
 ## Try a delivery decision
 
 [Install a release](INSTALL.md) or build with Rust 1.93.1 and Cargo.

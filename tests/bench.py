@@ -1,8 +1,10 @@
 """Fixture-specific command comparisons. No timing thresholds."""
+import argparse
 import hashlib
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -16,7 +18,59 @@ def output(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+def compare(name, args, expected, check):
+    tool, *flags = args
+    old = str(baseline / tool)
+    new = shutil.which(tool)
+    assert new and baseline.resolve() != Path(new).parent.resolve()
+    modes = {"old": [old, *flags], "full": [new, *flags], "brief": [new, *flags, "--brief"]}
+    times = {key: [] for key in modes}
+    order = list(modes)
+    for _ in range(63):
+        results = {}
+        for key in order:
+            start = time.perf_counter_ns()
+            r = subprocess.run(modes[key], capture_output=True)
+            times[key].append((time.perf_counter_ns() - start) / 1e6)
+            assert r.returncode == expected, r
+            results[key] = r.stdout, r.stderr
+        order = order[1:] + order[:1]
+        assert results["old"] == results["full"]
+        stdout, stderr = results["brief"]
+        assert not stderr and check(results["full"][0])
+        full, brief = json.loads(results["full"][0]), json.loads(stdout)
+        assert brief["status"] == full["status"]
+        assert brief.get("warnings", []) == full["warnings"]
+        data = full["data"]
+        if tool == "agent-test-results":
+            for k in ("total", "failed", "skipped", "passed", "provenance", "omitted"):
+                assert brief[k] == data[k]
+            assert brief.get("failures", []) == [
+                {k: v for k, v in f.items() if v != ""} for f in data["failures"]]
+        elif tool == "agent-context":
+            for k in ("root", "revision", "head", "worktree", "staged", "unstaged", "untracked", "conflicted"):
+                assert brief[k] == data[k]
+        else:
+            required = {"tests": "pass", "deployment": ["unverified", "digest mismatch"]}
+            if name == "evidence-512":
+                required["ci"] = "pass"
+            assert brief["observed"] == (512 if name == "evidence-512" else 1)
+            assert brief["requirements"][0]["checks"] == required
+            assert brief["requirements"][0]["status"] == "unverified"
+            assert brief["observations"] == {"0": ["deployment", "digest mismatch"]}
+    for key in modes:
+        out, err = results[key]
+        args_text = " ".join([tool, *modes[key][1:]])
+        tokens = [len(enc.encode_ordinary(text)) for text in (args_text, out.decode(), err.decode())]
+        print(name, key, len(out), len(err), sum(tokens[1:]), sum(tokens),
+              round(statistics.median(times[key]), 3),
+              sum(t < old for t, old in zip(times[key], times["old"])))
+
+
 def measure(name, commands, expected, check):
+    if baseline and commands[0][0].startswith("agent-"):
+        compare(name, commands[0], expected[0], check)
+        return
     elapsed = []
     for _ in range(11):
         start = time.perf_counter_ns()
@@ -83,12 +137,36 @@ def bench():
                    ["jq", "-se", deploy, "criteria", "obs"]], [0, 0], lambda b: b.split() == [b"true"]*2)
     measure("combined-jq", [["jq", "-se", f"[({test}),({deploy.replace('.[1]', '.[3]')})]",
                             "criteria", "ctx", "tests", "obs"]], [0], lambda b: json.loads(b) == [True, True])
-    measure("evidence", [["agent-evidence", "--requirements", "criteria", "--context", "ctx",
-            "--tests", "tests", "--observations", "obs"]], [3],
+    command = ["agent-evidence", "--requirements", "criteria", "--context", "ctx",
+               "--tests", "tests", "--observations", "obs"]
+    measure("evidence", [command], [3],
             lambda b: (r := json.loads(b)["data"]["requirements"][0])["status"] == "unverified"
             and r["checks"][0]["status"] == "pass" and r["checks"][1]["reason"] == "digest mismatch")
 
+    if baseline:
+        criteria = json.loads(Path("criteria").read_text())
+        criteria["requirements"][0]["checks"].append("ci")
+        save("criteria", criteria)
+        records = json.loads(Path("obs").read_text())
+        records["observations"].extend(dict(check="ci", exit_code=0, revision=rev, run_id="demo",
+            target="stage", at="2025-01-02T00:00:00Z", source=f"job-{i}") for i in range(511))
+        save("obs", records)
+        print("512 observations bytes", Path("obs").stat().st_size)
+        compare("evidence-512", command, 3, lambda b: len(json.loads(b)["sources"]) == 514)
 
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--baseline", type=Path, help="directory containing v0.1.0 executables")
+baseline = parser.parse_args().baseline
+if baseline:
+    import tiktoken
+    baseline = baseline.resolve()
+    enc = tiktoken.get_encoding("o200k_base")
+    print("o200k_base", tiktoken.__version__)
+    for name in ("agent-context", "agent-test-results", "agent-evidence"):
+        assert output(str(baseline / name), "--version") == f"{name} 0.1.0"
+        print(output(name, "--version"))
+    print("paired: case mode stdout stderr output_tokens total_tokens median_ms wins_of_63")
 print(platform.system(), platform.release(), platform.machine(), platform.python_version(),
       output("git", "--version"), output("jq", "--version"), output("rustc", "-V"))
 with tempfile.TemporaryDirectory() as work:

@@ -5,7 +5,7 @@ Use a fresh directory. Set VERSION and HOST to the version and architecture you 
 
 ```sh
 set -e
-VERSION=v0.1.0
+VERSION=v0.2.0
 HOST=aarch64-apple-darwin
 repo=Komdosh/agent-tools
 name=agent-tools-$HOST

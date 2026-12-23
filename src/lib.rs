@@ -8,13 +8,28 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+static BRIEF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn brief() -> bool {
+    BRIEF.get().copied().unwrap_or(false)
+}
+
 pub fn args(tool: &str, help: &str, allowed: &[&str]) -> Vec<(String, String)> {
-    let a: Vec<_> = std::env::args_os()
+    let mut a: Vec<_> = std::env::args_os()
         .skip(1)
         .map(|s| s.into_string().unwrap_or_default())
         .collect();
+    if let Some(i) = a.iter().position(|s| s == "--brief") {
+        let _ = BRIEF.set(true);
+        if i % 2 != 0 {
+            invalid(tool)
+        }
+        a.remove(i);
+    }
     if a == ["--help"] {
-        println!("{help}\nExit 0 complete, 1 negative, 2 invalid, 3 incomplete.");
+        println!(
+            "{help}\n--brief  Short JSON for reading. Omit for full v1 records and evidence inputs.\nExit 0 complete, 1 negative, 2 invalid, 3 incomplete."
+        );
         std::process::exit(0)
     }
     if a == ["--version"] {
@@ -43,13 +58,45 @@ pub fn invalid(tool: &str) -> ! {
         json!([]),
     )
 }
-pub fn emit(tool: &str, code: u8, data: Value, warnings: Vec<String>, sources: Value) -> ! {
+#[derive(serde::Serialize)]
+struct Report<'a, S> {
+    data: Value,
+    schema_version: u8,
+    sources: S,
+    status: &'a str,
+    tool: &'a str,
+    warnings: Vec<String>,
+}
+
+pub fn emit(
+    tool: &str,
+    code: u8,
+    mut data: Value,
+    warnings: Vec<String>,
+    sources: impl serde::Serialize,
+) -> ! {
     let status = ["pass", "fail", "invalid", "incomplete"][code as usize];
-    let out=json!({"schema_version":1,"tool":tool,"status":status,"data":data,"warnings":warnings,"sources":sources}).to_string();
+    let out = if brief() {
+        data["status"] = json!(status);
+        if !warnings.is_empty() {
+            data["warnings"] = json!(warnings)
+        }
+        data.to_string()
+    } else {
+        serde_json::to_string(&Report {
+            data,
+            schema_version: 1,
+            sources,
+            status,
+            tool,
+            warnings,
+        })
+        .unwrap()
+    };
     if out.len() > 4 * 1024 * 1024 {
         invalid(tool)
     }
-    if code != 0 {
+    if code != 0 && !brief() {
         eprintln!("{tool}: {status}. See JSON details and --help.")
     }
     println!("{out}");
@@ -69,10 +116,15 @@ pub fn safe_path(path: &Path) -> bool {
     true
 }
 pub fn read_file(path: &Path) -> Option<Vec<u8>> {
-    if !safe_path(path) || !path.is_file() {
+    if !safe_path(path) {
         return None;
     }
-    let mut buf = Vec::new();
+    let meta = path.metadata().ok()?;
+    let size = meta.len();
+    if !meta.is_file() || size > 16777216 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(size as usize + 1);
     std::fs::File::open(path)
         .ok()?
         .take(16777217)
