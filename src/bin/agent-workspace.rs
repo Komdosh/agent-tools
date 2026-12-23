@@ -9,6 +9,7 @@ const HELP:&str="agent-workspace [NAME] [--cwd DIR] [--root DIR] [--memory | --a
 Find workflow files from the current directory up to the nearest checkout or explicit ancestor. Prints paths only.";
 
 fn main() {
+    let standalone = env::args_os().len() == 2;
     let mut args = env::args_os()
         .skip(1)
         .map(|s| s.into_string().unwrap_or_else(|_| invalid(TOOL)));
@@ -18,11 +19,11 @@ fn main() {
     let mut name = None;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--version" => {
+            "--version" if standalone => {
                 println!("{TOOL} {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            "--help" => {
+            "--help" if standalone => {
                 println!("{HELP}");
                 return;
             }

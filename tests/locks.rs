@@ -142,3 +142,41 @@ fn interrupted_supervisor_leaves_claim() {
     drop(input);
     check(lock(dir).args(["--owner", "one", "release", "key"]), 0);
 }
+
+#[test]
+fn informational_flags_are_standalone_or_child_arguments() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    for flag in ["--version", "--help"] {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_agent-lock"))
+                .arg(flag)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        check(
+            lock(dir).args(["--owner", "qa", "run", flag, "--", "false"]),
+            2,
+        );
+        check(lock(dir).args(["--owner", "qa", "claim", "build", flag]), 2);
+    }
+    assert!(!dir.join("locks").exists());
+    let out = lock(dir)
+        .args([
+            "--owner",
+            "qa",
+            "run",
+            "build",
+            "--",
+            "printf",
+            "%s %s",
+            "--version",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"--version --help");
+}

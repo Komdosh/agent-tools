@@ -103,3 +103,43 @@ fn unchanged_tree_needs_no_backup() {
     assert_eq!(run(root, "update", 0)["data"]["changed"], false);
     assert!(!root.join("backup").exists());
 }
+
+#[test]
+fn reject_aliased_inputs_and_nested_backups() {
+    let tmp = fixture();
+    let root = tmp.path();
+    symlink("active", root.join("alias")).unwrap();
+    let mut cases = vec![
+        ("alias", "base", "backup"),
+        ("active", "base", "alias/backup"),
+    ];
+    if root.join("ACTIVE").exists() {
+        cases.extend([
+            ("ACTIVE", "active", "backup"),
+            ("ACTIVE", "base", "active/backup"),
+        ]);
+    }
+    for (active, base, backup) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-skills"))
+            .current_dir(root)
+            .args([
+                "update",
+                "--check",
+                "--active",
+                active,
+                "--base",
+                base,
+                "--upstream",
+                "new",
+                "--backup",
+                backup,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{active} {base} {backup} {out:?}"
+        );
+    }
+}

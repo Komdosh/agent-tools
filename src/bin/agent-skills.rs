@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -240,6 +240,7 @@ fn main() {
         _ => invalid(TOOL),
     };
     let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut identities = BTreeSet::new();
     let mut check = false;
     let mut iter = options.iter();
     while let Some(key) = iter.next() {
@@ -259,18 +260,27 @@ fn main() {
             .canonicalize()
             .unwrap_or_else(|_| invalid(TOOL))
             .join(p.file_name().unwrap());
-        if root.is_symlink()
-            || root.to_str().is_none()
-            || paths
-                .values()
-                .any(|d| root.starts_with(d) || d.starts_with(&root))
-            || paths.insert(key.clone(), root).is_some()
-        {
+        let root = match root.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && identities.insert((meta.dev(), meta.ino())) => {
+                root.canonicalize().unwrap_or_else(|_| invalid(TOOL))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => root,
+            _ => invalid(TOOL),
+        };
+        if root.to_str().is_none() || paths.insert(key.clone(), root).is_some() {
             invalid(TOOL)
         }
     }
     if paths.len() != keys.len() {
         invalid(TOOL)
+    }
+    for root in paths.values() {
+        for parent in root.ancestors().skip(1) {
+            let meta = parent.metadata().unwrap_or_else(|_| invalid(TOOL));
+            if identities.contains(&(meta.dev(), meta.ino())) {
+                invalid(TOOL)
+            }
+        }
     }
     match run(action, &paths, check) {
         Ok((code, data)) => emit(TOOL, code, data, vec![], json!([paths])),

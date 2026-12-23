@@ -107,6 +107,7 @@ fn release(state: &mut Registry, req: &Request) -> io::Result<()> {
 fn execute() -> io::Result<i32> {
     let start = Instant::now();
     let mut args = env::args_os().skip(1);
+    let standalone = args.len() == 1;
     let mut store = None;
     let mut owner = None;
     let mut wait = None;
@@ -118,11 +119,11 @@ fn execute() -> io::Result<i32> {
         let arg = arg.into_string().map_err(|_| invalid())?;
         let mut next = || args.next().ok_or_else(invalid);
         match arg.as_str() {
-            "--help" => {
+            "--help" if standalone => {
                 println!("{HELP}");
                 return Ok(0);
             }
-            "--version" => {
+            "--version" if standalone => {
                 println!("agent-lock {}", env!("CARGO_PKG_VERSION"));
                 return Ok(0);
             }

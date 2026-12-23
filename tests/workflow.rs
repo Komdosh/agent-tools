@@ -130,3 +130,18 @@ fn combined_preserves_failures_even_when_waived() {
         assert!(path.with_extension("json").is_file() && path.with_extension("stderr").is_file());
     }
 }
+
+#[test]
+fn introspection_cannot_skip_a_check() {
+    for (tool, option) in [
+        (env!("CARGO_BIN_EXE_agent-doctor"), "--strict"),
+        (env!("CARGO_BIN_EXE_agent-workspace"), "build"),
+    ] {
+        for flag in ["--version", "--help"] {
+            for args in [[option, flag], [flag, option]] {
+                let out = Command::new(tool).args(args).output().unwrap();
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+            }
+        }
+    }
+}
