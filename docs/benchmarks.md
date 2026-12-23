@@ -89,3 +89,9 @@ and a standalone Python checklist. Neither baseline shipped in the public archiv
 | 250 | 76.0 / 86.8 | 50.8 / 52.6 | 22.1 / 32.1 |
 
 This includes pin checks and locking. Results depend on filesystem latency.
+
+## 0.4.0 context cost
+
+The [README comparison](../README.md#how-much-context-does-it-save) uses **full and brief from the same v0.4.0 release**. Repeat the 63-round evidence benchmark above with the v0.4.0 binaries first on PATH and v0.1.0 as the reference. Compare the `total_tokens` column for the full and brief rows. The measured environment was Darwin arm64, Python 3.12.0, Git 2.98.0 and tiktoken 0.14.0 with o200k_base.
+
+The 512-observation case produced 43,658 output tokens in full mode and 55 in brief mode. The rest were command arguments. Generated identifiers and paths can change the exact counts. Full output retains the provenance needed for an audit.
