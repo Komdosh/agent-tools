@@ -49,3 +49,20 @@ scenario 3
 scenario 3 "$b" true
 scenario 1 "$a" false
 scenario 0 "$a" true
+
+# Exercise the packaged workflow in this disposable checkout.
+agent-doctor --task evidence --compact --strict >/dev/null
+agent-pin tools >/dev/null
+tools/agent-plan demo.plan add test "Run checks" "All checks pass" 1 >/dev/null
+mkdir -p baseline candidate
+echo "Example" >baseline/SKILL.md
+cp baseline/SKILL.md candidate/
+agent-skills status --active candidate --base baseline >/dev/null
+cp report.xml run.json criteria.json checks.json service/
+cd service
+echo "Example" >AGENTS.md
+agent-workspace --brief >/dev/null
+../tools/agent-lock --store ../locks --owner demo run test -- agent-check ../audit criteria.json checks.json run.json report.xml >/dev/null
+for stage in context tests evidence; do
+	[[ $(cat "../audit/$stage.exit") == 0 ]]
+done

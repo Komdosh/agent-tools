@@ -4,7 +4,7 @@
   "required": ["schema_version","tool","status","warnings","sources","data"],
   "properties": {
     "schema_version": {"const": 1},
-    "tool": {"enum":["agent-context","agent-test-results","agent-evidence"]},
+    "tool": {"enum":["agent-context","agent-test-results","agent-evidence","agent-workspace","agent-plan","agent-skills"]},
     "status": {"enum":["pass","fail","invalid","incomplete"]},
     "warnings": {"type":"array","items":{"type":"string"}},
     "sources": {"type":"array"},
@@ -12,6 +12,9 @@
   },
   "if":{"properties":{"status":{"const":"pass"}}},
   "then":{"oneOf":[
+    {"properties":{"tool":{"const":"agent-workspace"},"data":{"required":["root","paths"],"properties":{"paths":{"type":"array","minItems":1}}}}},
+    {"properties":{"tool":{"const":"agent-plan"},"data":{"required":["percent","verified","total","finished","ready","attempts"]}}},
+    {"properties":{"tool":{"const":"agent-skills"},"data":{"required":["action"]}}},
     {"properties":{"tool":{"const":"agent-context"},"data":{"required":["kind","revision"],"properties":{"kind":{"enum":["repository","workspace","outside"]}}}}},
     {"properties":{"tool":{"const":"agent-test-results"},"data":{"required":["total","passed","failed","skipped","failures","provenance"],"properties":{"failed":{"const":0},"passed":{"type":"integer","minimum":1}}}}},
     {"properties":{"tool":{"const":"agent-evidence"},"data":{"required":["requirements"],"properties":{"requirements":{"type":"array","minItems":1,"items":{"required":["id","status"],"properties":{"status":{"enum":["pass","not_applicable"]}}}}}}}}

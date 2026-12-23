@@ -1,4 +1,8 @@
-# Agent Tools 0.2.0 measurements
+# Agent Tools measurements
+
+See [0.3.0 workflow commands](#030-workflow-commands) for the seven new tools.
+
+## 0.2.0 evidence commands
 
 Use the [driver](../tests/bench.py) with a verified [0.1.0 release](https://github.com/Komdosh/agent-tools/releases/tag/v0.1.0) in a separate directory.
 Set BASELINE to the absolute directory containing those three binaries. Use Python 3.12 with
@@ -45,3 +49,26 @@ Timings are observations on one machine and are never CI thresholds.
 - The original narrow commands took 18.95 ms for two XPath queries (20 output bytes), 19.30 ms for Git status and root (274 bytes), 15.10 ms for two jq checks (10 bytes) and 7.76 ms for combined jq (19 bytes). Those comparisons use 11 runs. Git remains faster for the narrower question. XPath and jq emit less text but rely on known input shapes and do not perform the same validation.
 
 For the earlier measurements see the [0.1.0 benchmark](https://github.com/Komdosh/agent-tools/blob/v0.1.0/docs/benchmarks.md).
+
+## 0.3.0 workflow commands
+
+Run `python3 tests/workflow_bench.py target/release` from the repository after a locked
+release build. The [driver](../tests/workflow_bench.py) uses a disposable checkout, a
+single-file skill and a synthetic passing report. It checks exits, counts and stage
+results. These macOS arm64 medians include process startup and captured output over
+21 trials after two warmups per command. Sizes depend on paths.
+
+| Operation | ms | stdout bytes |
+|---|---:|---:|
+| Doctor, three evidence tools | 9.86 | 637 |
+| Workspace, named skill | 5.65 | 217 |
+| Lock status, idle | 4.47 | 39 |
+| Pin, verify existing pair | 8.03 | 189 |
+| Skills, check unchanged copy | 4.44 | 63 |
+| Plan, 50 pending items | 4.53 | 6404 |
+| Same plan, brief | 4.35 | 402 |
+| Combined check, 1000 cases | 37.19 | 102 |
+
+Both plan checks returned incomplete. Brief mode saved 94% of stdout by leaving
+item details on disk. Use show to inspect those details. These numbers measure
+individual commands and exclude time spent running the actual tests or reviewing evidence.

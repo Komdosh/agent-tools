@@ -1,0 +1,391 @@
+use agent_tools::{brief, emit, read_file, safe_path, set_brief};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+
+const TOOL: &str = "agent-plan";
+const HELP: &str = "agent-plan FILE COMMAND [--brief]
+add ID RESULT CHECK WEIGHT [DEPENDENCY ...]    WEIGHT 1..100
+priority ID P0..P9 | after ID [DEPENDENCY ...]
+start ID OWNER | verify ID TOKEN EVIDENCE
+block ID REASON | reopen ID REASON | retire ID REASON
+finish PASS EVIDENCE | show | check | batch
+batch reads a JSON array of argument arrays (strings) from stdin.
+Use a dedicated file in an existing directory. Limit 1 MiB, 1024 items.
+Exit 0 success, 2 invalid input or storage error, 3 unfinished check.";
+
+type Result<T> = std::result::Result<T, &'static str>;
+type Ids = BTreeSet<String>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Pending(Option<String>),
+    Active { owner: String, token: String },
+    Verified(String),
+    Blocked(String),
+    Retired(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    result: String,
+    check: String,
+    weight: u8,
+    priority: u8,
+    after: Ids,
+    state: State,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    items: BTreeMap<String, Item>,
+    acceptance: Option<String>,
+}
+
+fn token() -> Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| "Cannot create token")?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn dependencies(args: &[&str]) -> Result<Ids> {
+    let ids: Ids = args.iter().map(|s| s.to_string()).collect();
+    if ids.len() != args.len() {
+        return Err("Duplicate dependency");
+    }
+    Ok(ids)
+}
+
+impl Plan {
+    fn ready(&self, item: &Item) -> bool {
+        matches!(item.state, State::Pending(_))
+            && item.after.iter().all(|id| {
+                self.items
+                    .get(id)
+                    .is_some_and(|i| matches!(i.state, State::Verified(_)))
+            })
+    }
+
+    fn complete(&self) -> bool {
+        self.items
+            .values()
+            .any(|i| matches!(i.state, State::Verified(_)))
+            && self
+                .items
+                .values()
+                .all(|i| matches!(i.state, State::Verified(_) | State::Retired(_)))
+    }
+
+    fn apply(&mut self, command: &[String], stale: &mut Ids) -> Result<()> {
+        if command
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 4096)
+        {
+            return Err("Expected nonempty arguments up to 4096 bytes");
+        }
+        let args: Vec<_> = command.iter().map(String::as_str).collect();
+        let [op, id, rest @ ..] = args.as_slice() else {
+            return Err("Missing arguments");
+        };
+        let id = *id;
+        if let ("finish", "PASS", [evidence]) = (*op, id, rest) {
+            if !self.complete()
+                || *evidence == "-"
+                || self
+                    .items
+                    .values()
+                    .any(|i| matches!(&i.state, State::Verified(e) if e == evidence))
+            {
+                return Err("Verify all live items and supply separate acceptance evidence");
+            }
+            self.acceptance = Some(evidence.to_string());
+            return Ok(());
+        }
+        let item = self.items.get(id);
+        if item.is_some_and(|i| matches!(i.state, State::Retired(_))) {
+            return Err("Retired item");
+        }
+        let ready = item.is_some_and(|i| self.ready(i));
+        let invalidate = match (*op, rest, self.items.get_mut(id)) {
+            ("add", [result, check, weight, deps @ ..], None) => {
+                let weight = weight
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|w| (1..=100).contains(w))
+                    .ok_or("Weight must be 1..100")?;
+                if self.items.len() >= 1024
+                    || id == "--brief"
+                    || id.len() > 128
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                {
+                    return Err("Invalid ID or plan full");
+                }
+                self.items.insert(
+                    id.into(),
+                    Item {
+                        result: result.to_string(),
+                        check: check.to_string(),
+                        weight,
+                        priority: 5,
+                        after: dependencies(deps)?,
+                        state: State::Pending(None),
+                    },
+                );
+                false
+            }
+            ("priority", [p], Some(i)) => {
+                let [b'P', digit @ b'0'..=b'9'] = p.as_bytes() else {
+                    return Err("Expected P0..P9");
+                };
+                if i.priority == digit - b'0' {
+                    return Ok(());
+                }
+                i.priority = digit - b'0';
+                false
+            }
+            ("after", deps, Some(i)) => {
+                let next = dependencies(deps)?;
+                if next == i.after {
+                    return Ok(());
+                }
+                i.after = next;
+                true
+            }
+            ("start", [owner], Some(i)) if *owner != "-" => {
+                if let State::Active { owner: current, .. } = &i.state {
+                    if current == owner {
+                        return Ok(());
+                    }
+                    stale.insert(id.into());
+                } else if !ready {
+                    return Err("Item is not ready");
+                }
+                i.state = State::Active {
+                    owner: owner.to_string(),
+                    token: token()?,
+                };
+                false
+            }
+            ("verify", [attempt, evidence], Some(i)) if *evidence != "-" => {
+                if !matches!(&i.state, State::Active{token,..} if token == attempt) {
+                    return Err("Stale or unknown attempt");
+                }
+                i.state = State::Verified(evidence.to_string());
+                false
+            }
+            ("block" | "reopen" | "retire", [reason], Some(i)) => {
+                if matches!(i.state, State::Active { .. } | State::Verified(_)) {
+                    stale.insert(id.into());
+                }
+                i.state = match *op {
+                    "block" => State::Blocked(reason.to_string()),
+                    "retire" => State::Retired(reason.to_string()),
+                    _ => State::Pending(Some(reason.to_string())),
+                };
+                true
+            }
+            _ => return Err("Invalid command, duplicate or unknown item"),
+        };
+        self.acceptance = None;
+        if *op == "add" || *op == "after" || *op == "retire" {
+            let item = &self.items[id];
+            if item.after.contains(id) || item.after.iter().any(
+                |d| !matches!(self.items.get(d),Some(i) if !matches!(i.state,State::Retired(_))),
+            ) {
+                return Err("Missing, retired or self dependency");
+            }
+        }
+        if invalidate {
+            let mut affected = Ids::from([id.into()]);
+            loop {
+                let count = affected.len();
+                for (key, item) in &self.items {
+                    if !item.after.is_disjoint(&affected)
+                        && !matches!(item.state, State::Retired(_))
+                    {
+                        if key == id {
+                            return Err("Dependency cycle");
+                        }
+                        if *op == "retire" {
+                            return Err("Redirect dependents first");
+                        }
+                        affected.insert(key.clone());
+                    }
+                }
+                if affected.len() == count {
+                    break;
+                }
+            }
+            for key in affected {
+                let i = self.items.get_mut(&key).unwrap();
+                if matches!(i.state, State::Active { .. } | State::Verified(_)) {
+                    stale.insert(key);
+                    i.state = State::Pending(None);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn encode(plan: &Plan) -> Result<Vec<u8>> {
+    let data = serde_json::to_string(plan).map_err(|_| "Cannot encode plan")?;
+    let bytes = format!(
+        "agent-plan-v1 {:x}\n{data}\n",
+        Sha256::digest(data.as_bytes())
+    )
+    .into_bytes();
+    if bytes.len() > 1_048_576 {
+        return Err("Plan exceeds 1 MiB");
+    }
+    Ok(bytes)
+}
+
+fn save(file: &Path, parent: &Path, data: &[u8]) -> Result<()> {
+    let tmp = parent.join(format!(".agent-plan-{}", token()?));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| "Cannot create temporary file")?;
+    if out
+        .write_all(data)
+        .and_then(|_| out.sync_all())
+        .and_then(|_| fs::rename(&tmp, file))
+        .is_err()
+    {
+        let _ = fs::remove_file(tmp);
+        return Err("Cannot save plan");
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
+    let [path, op, rest @ ..] = args else {
+        return Err("Expected FILE COMMAND");
+    };
+    let file = Path::new(path);
+    if !safe_path(file) || file.file_name().is_none() {
+        return Err("Unsafe plan path");
+    }
+    let commands = match op.as_str() {
+        "show" | "check" if rest.is_empty() => vec![],
+        "batch" if rest.is_empty() => {
+            let mut data = Vec::new();
+            std::io::stdin()
+                .take(1_048_577)
+                .read_to_end(&mut data)
+                .map_err(|_| "Cannot read batch")?;
+            let batch: Vec<Vec<String>> =
+                serde_json::from_slice(&data).map_err(|_| "Expected JSON argument arrays")?;
+            if data.len() > 1_048_576 || batch.is_empty() || batch.len() > 1024 {
+                return Err("Invalid batch size");
+            }
+            batch
+        }
+        _ => vec![args[1..].to_vec()],
+    };
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The directory stays stable across atomic replacements of the plan.
+    let directory = File::open(parent).map_err(|_| "Cannot open plan directory")?;
+    directory.lock().map_err(|_| "Cannot lock plan directory")?;
+    let mut plan = if file.try_exists().map_err(|_| "Cannot inspect plan")? {
+        let bytes = read_file(file).ok_or("Cannot read plan")?;
+        let body = bytes
+            .splitn(2, |&b| b == b'\n')
+            .nth(1)
+            .ok_or("Unknown plan format")?;
+        let plan: Plan = serde_json::from_slice(body).map_err(|_| "Invalid plan")?;
+        if encode(&plan)? != bytes {
+            return Err("Unrecognized or edited plan");
+        }
+        plan
+    } else if commands.is_empty() {
+        return Err("Missing plan");
+    } else {
+        Plan::default()
+    };
+    let mut stale = Ids::new();
+    for command in &commands {
+        plan.apply(command, &mut stale)?;
+    }
+    let mut total = 0;
+    let mut verified = 0;
+    let mut weight = 0u32;
+    let mut passed = 0u32;
+    let mut attempts = BTreeMap::new();
+    let mut ready = Vec::new();
+    for (id, item) in &plan.items {
+        if matches!(item.state, State::Retired(_)) {
+            continue;
+        }
+        total += 1;
+        weight += u32::from(item.weight);
+        if matches!(item.state, State::Verified(_)) {
+            verified += 1;
+            passed += u32::from(item.weight);
+        }
+        if let State::Active { token, .. } = &item.state {
+            attempts.insert(id, token);
+        }
+        if plan.ready(item) {
+            ready.push(id);
+        }
+    }
+    ready.sort_by_key(|id| plan.items[*id].priority);
+    let finished = plan.acceptance.is_some() && plan.complete();
+    let percent = if finished {
+        100
+    } else {
+        ((100 * passed + weight / 2) / weight.max(1)).min(99)
+    };
+    let mut data = json!({"percent":percent,"verified":verified,"total":total,"attempts":attempts,"ready":ready,"finished":finished,"stale":stale});
+    if !brief() || op == "show" {
+        data["plan"] = json!(plan);
+    }
+    if !commands.is_empty() {
+        save(file, parent, &encode(&plan)?)?;
+    }
+    Ok((if op == "check" && !finished { 3 } else { 0 }, data))
+}
+
+fn main() {
+    let mut args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.into_string().unwrap_or_default())
+        .collect();
+    if args == ["--help"] {
+        println!("{HELP}");
+        return;
+    }
+    if args == ["--version"] {
+        println!("{TOOL} {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.last().is_some_and(|s| s == "--brief") {
+        args.pop();
+        set_brief();
+    }
+    match run(&args) {
+        Ok((code, data)) => emit(TOOL, code, data, vec![], json!([])),
+        Err(error) => emit(TOOL, 2, json!({}), vec![error.into()], json!([])),
+    }
+}

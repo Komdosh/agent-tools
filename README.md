@@ -1,7 +1,24 @@
 # Agent Tools
 
-Three native commands help coding agents check their work before claiming success.
-Each reads local inputs and writes one compact JSON object. No model key or service is required.
+Ten native commands help coding agents find local workflows, coordinate work and check results.
+They run locally on macOS and Linux. No model key or service is required.
+
+## Plan and run work
+
+| Command | When to use it |
+|---|---|
+| [agent-doctor](docs/workflow.md#agent-doctor) | Probe only the tools needed for a task with `--task search --compact`. |
+| [agent-workspace](docs/workflow.md#agent-workspace) | Locate checkout instructions and named workflows without loading their contents. |
+| [agent-pin](docs/pin.md) | Freeze the lock and plan executables for an ongoing task. |
+| [agent-plan](docs/plan.md) | Track dependencies, assignment attempts and acceptance across sessions. |
+| [agent-lock](docs/lock.md) | Claim a set of resources or hold them while a command runs. |
+| [agent-skills](docs/skills.md) | Preview and merge a local skill update while preserving edits and a recovery copy. |
+| [agent-check](docs/workflow.md#agent-check) | Run all three evidence commands once and retain private records. |
+
+Start with fresh, private paths for state. Check for command name collisions before
+changing PATH. These tools do not migrate other programs' files or active sessions.
+
+## Inspect evidence
 
 | Question | Command | What to inspect |
 |---|---|---|
@@ -11,7 +28,7 @@ Each reads local inputs and writes one compact JSON object. No model key or serv
 
 ## Keep agent context small
 
-Use `--brief` when reading a decision. Leave it off when saving evidence or feeding another command.
+For the three evidence commands, use `--brief` when reading a decision. Leave it off when saving evidence or feeding another command.
 Both modes perform the same checks. A short answer contains the status and any warnings on stdout,
 so capture stdout even for nonzero exits. There is no duplicate stderr diagnostic in this mode.
 
@@ -63,7 +80,8 @@ Evidence is only as trustworthy as its producer. Keep the original reports and o
 ## Use from an agent
 
 Invoke a command directly, capture stdout even on failure and check the exit code.
-In descending priority, 2 means invalid input, 1 means a negative result, 3 means incomplete evidence and 0 means success.
+For the three evidence commands, in descending priority, 2 means invalid input, 1 means a negative result, 3 means incomplete evidence and 0 means success.
+Other commands document their own results and exit codes above.
 Read warnings even when counts are available. See the [v1 result schema](schemas/result-v1.json)
 and [invalid invocation example](examples/invalid.json). Ignore unknown additional fields within v1.
 Use `--help` for limits and `--version` for the installed version.

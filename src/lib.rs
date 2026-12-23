@@ -20,7 +20,7 @@ pub fn args(tool: &str, help: &str, allowed: &[&str]) -> Vec<(String, String)> {
         .map(|s| s.into_string().unwrap_or_default())
         .collect();
     if let Some(i) = a.iter().position(|s| s == "--brief") {
-        let _ = BRIEF.set(true);
+        set_brief();
         if i % 2 != 0 {
             invalid(tool)
         }
@@ -133,6 +133,10 @@ pub fn read_file(path: &Path) -> Option<Vec<u8>> {
     (buf.len() <= 16777216).then_some(buf)
 }
 pub fn capture(cmd: &mut Command) -> Option<Vec<u8>> {
+    capture_with_timeout(cmd, Duration::from_secs(15))
+}
+
+pub fn capture_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
@@ -141,7 +145,7 @@ pub fn capture(cmd: &mut Command) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     let pipe = child.stdout.take()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     let (writer, reader) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -149,7 +153,7 @@ pub fn capture(cmd: &mut Command) -> Option<Vec<u8>> {
             let _ = writer.send(b);
         }
     });
-    match child.wait_timeout(Duration::from_secs(15)) {
+    match child.wait_timeout(timeout) {
         Ok(Some(s)) if s.success() => reader
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok(),
@@ -162,4 +166,8 @@ pub fn capture(cmd: &mut Command) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+pub fn set_brief() {
+    let _ = BRIEF.set(true);
 }
