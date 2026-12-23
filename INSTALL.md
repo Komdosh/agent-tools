@@ -1,6 +1,6 @@
 # Install Agent Tools
 
-## One-line install
+## One-line install or update
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | sh
@@ -15,13 +15,21 @@ export PATH="$HOME/.local/bin:$PATH"
 agent-doctor --task search --compact
 ```
 
-Repeating the same installation reuses matching binaries. A conflicting command stops installation. To try a newer release alongside existing tools, choose a fresh absolute prefix.
+### Updating an existing installation
+
+Run the same command with the same prefix. On the first upgrade, the installer recognizes the original direct links and routes them through `share/agent-tools/current` while they still point to the old binaries. After checking the new release it switches that single link atomically. Reinstalling the same release reuses matching binaries. A failed download or checksum leaves the active version in place.
+
+Only use a trusted prefix you own. The installer leaves settings, skill edits, task files and previous releases alone. It stops on unrelated commands, conflicting links, changed destination binaries or a downgrade. Keep custom wrappers separate. To install alongside a customized setup, choose a fresh absolute prefix.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | AGENT_TOOLS_PREFIX="$HOME/agent-tools-preview" sh
 ```
 
-To remove an installation, unlink only the commands that point into that release. Keep the versioned directory until all sessions that use it have finished.
+### Sessions and recovery
+
+Keep old release directories intact while tasks use them. For long-running scripts, save the physical version directory once with `tools=$(cd -P "$HOME/.local/share/agent-tools/current" && pwd)` and invoke `"$tools/agent-session"` or other commands directly. For a temporary rollback use the original version directory on PATH in a separate shell. Never repin a running task.
+
+After an interruption, confirm no installer is running before removing an empty `share/agent-tools/releases/.install.lock` with `rmdir`. Rerun the same command. To uninstall, unlink only the managed links in `bin` and the matching `current` link after all dependent tasks have finished.
 
 ## Install a verified archive
 

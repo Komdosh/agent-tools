@@ -8,13 +8,13 @@
 
 Agent Tools is a set of 11 Rust commands for agents that can run a shell. Inspect a checkout, find failed tests, check what actually shipped and coordinate work across sessions. Runs locally on macOS and Linux, without an API key or a background service.
 
-## Install
+## Install or update
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Komdosh/agent-tools/main/install.sh | sh
 ```
 
-The [installer](install.sh) downloads the latest stable release for macOS or glibc Linux (ARM64 or x86-64), verifies SHA-256 and links the commands into `~/.local/bin`. No sudo or shell configuration changes. Existing commands are preserved.
+The [installer](install.sh) downloads the latest stable release for macOS or glibc Linux (ARM64 or x86-64), verifies SHA-256 and links the commands into `~/.local/bin`. Run the same command again to update. Existing sessions keep their pinned tools. Settings, shell profiles and older releases stay in place. No sudo required.
 
 [Verify manually or choose a prefix](INSTALL.md) · [Browse commands](#choose-a-command) · [Benchmarks](docs/benchmarks.md) · [Contribute](CONTRIBUTING.md)
 

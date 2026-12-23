@@ -3,6 +3,12 @@
 Keep all release binaries together and use the same release path throughout a
 task. Start in an empty, owner-only directory on a trusted local filesystem.
 
+After an [installer upgrade](../INSTALL.md#updating-an-existing-installation),
+the new launcher can resume an existing task by comparing both pins against
+a single retained older release in the same user-owned releases directory.
+It runs the task’s original pinned binaries. If verification fails, use the
+original verified version path and check the pins before continuing.
+
 ```sh
 task=$(mktemp -d)
 agent-session "$task" init

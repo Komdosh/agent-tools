@@ -83,3 +83,47 @@ fn protect_existing_work_and_pins() {
     call(dir, &["add", "A", "a", "a", "1"], "", 2);
     assert!(!dir.join("tasks/execution.plan").exists());
 }
+
+#[test]
+fn upgrade_accepts_only_an_intact_pair_from_one_installed_release() {
+    let root = tempfile::tempdir().unwrap();
+    let task = root.path().join("task");
+    fs::create_dir(&task).unwrap();
+    fs::set_permissions(&task, fs::Permissions::from_mode(0o700)).unwrap();
+    call(&task, &["init"], "", 0);
+    call(&task, &["add", "A", "build", "check", "1"], "", 0);
+    let releases = root.path().join("releases");
+    fs::create_dir(&releases).unwrap();
+    fs::set_permissions(&releases, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = releases.join("v0.4.0");
+    let new = releases.join(concat!("v", env!("CARGO_PKG_VERSION")));
+    for dir in [&old, &new] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_agent-session"),
+            dir.join("agent-session"),
+        )
+        .unwrap();
+    }
+    for name in ["agent-lock", "agent-plan"] {
+        fs::copy(task.join("native").join(name), old.join(name)).unwrap();
+        fs::write(new.join(name), "different release").unwrap();
+    }
+    let show = || {
+        Command::new(new.join("agent-session"))
+            .arg(&task)
+            .arg("show")
+            .output()
+            .unwrap()
+    };
+    let result = show();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        fs::read(task.join("tasks/execution.md")).unwrap()
+    );
+    fs::remove_file(old.join("agent-plan")).unwrap();
+    fs::copy(task.join("native/agent-plan"), new.join("agent-plan")).unwrap();
+    assert_eq!(show().status.code(), Some(2));
+}
