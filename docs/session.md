@@ -1,0 +1,30 @@
+# agent-session
+
+Keep all release binaries together and use the same release path throughout a
+task. Start in an empty, owner-only directory on a trusted local filesystem.
+
+```sh
+task=$(mktemp -d)
+agent-session "$task" init
+agent-session "$task" batch <<'ITEMS'
+add A "Build package" "Package opens" 1
+start A builder
+ITEMS
+agent-session "$task" show
+```
+
+Record the token printed after `attempt A`. After actually testing the package,
+use `agent-session "$task" verify A "$token" build.log`. After acceptance run
+`agent-session "$task" finish PASS review.log` and `agent-session "$task" check`.
+An incomplete check returns 3. See [plan commands](plan.md) for dependencies
+and reassignment. Batch takes one command per line with shell quoting, literal
+hashes and no expansion. A failed validation rejects the whole batch.
+
+The launcher compares both pinned helpers in native/ against the release
+and serializes commands with [agent-lock](lock.md) in plan-lock/. Keep all
+three directories, including tasks/. Use the original writer for older tasks.
+Never edit tasks/execution.plan or its generated view tasks/execution.md.
+Each file is replaced atomically, state first. If interrupted, inspect the lock
+and the actual task state before retrying. Use show to rebuild a missing or
+stale generated view. Save manual edits separately before moving an edited
+view aside. Checksums detect accidental edits and cannot authenticate untrusted data.

@@ -72,3 +72,20 @@ results. These macOS arm64 medians include process startup and captured output o
 Both plan checks returned incomplete. Brief mode saved 94% of stdout by leaving
 item details on disk. Use show to inspect those details. These numbers measure
 individual commands and exclude time spent running the actual tests or reviewing evidence.
+
+## 0.4.0 Markdown sessions
+
+Run `python3 tests/markdown_bench.py target/release/agent-session` after a
+release build. Median wall time in ms over 21 processes per action after two
+warmups on macOS arm64 with Rust 1.93.1. Each write toggles priority and each
+show checks the complete row count and updated priority. These local measurements
+interleaved the new command with a previous local Python adapter around 0.3.0
+and a standalone Python checklist. Neither baseline shipped in the public archive.
+
+| Rows | Prior adapter show / write | Standalone show / write | Native session show / write |
+|---|---|---|---|
+| 1 | 74.8 / 83.9 | 49.8 / 50.3 | 22.5 / 31.6 |
+| 50 | 74.0 / 84.4 | 50.2 / 50.7 | 21.9 / 31.4 |
+| 250 | 76.0 / 86.8 | 50.8 / 52.6 | 22.1 / 32.1 |
+
+This includes pin checks and locking. Results depend on filesystem latency.

@@ -22,7 +22,15 @@ const TOPICS: &[(&str, &str)] = &[
 
 fn find(name: &str) -> Option<PathBuf> {
     if name.starts_with("agent-") {
-        return Some(env::current_exe().ok()?.parent()?.join(name)).filter(|p| p.is_file());
+        return Some(
+            env::current_exe()
+                .ok()?
+                .canonicalize()
+                .ok()?
+                .parent()?
+                .join(name),
+        )
+        .filter(|p| p.is_file());
     }
     env::split_paths(&env::var_os("PATH")?)
         .filter(|d| d.is_absolute())

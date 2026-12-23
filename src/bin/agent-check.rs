@@ -46,7 +46,7 @@ fn stage(bin: &Path, out: &Path, name: &str, tool: &str, args: &[&str]) -> io::R
 }
 
 fn check(args: &[String]) -> io::Result<u8> {
-    let bin = env::current_exe()?;
+    let bin = env::current_exe()?.canonicalize()?;
     let bin = bin.parent().unwrap();
     let out = Path::new(&args[0]);
     let invalid = || io::Error::other(USAGE);

@@ -5,7 +5,7 @@ Use a fresh directory. Set VERSION and HOST to the version and architecture you 
 
 ```sh
 set -e
-VERSION=v0.3.0
+VERSION=v0.4.0
 HOST=aarch64-apple-darwin
 repo=Komdosh/agent-tools
 name=agent-tools-$HOST
@@ -25,7 +25,7 @@ To roll back, close the shell and select your previous verified directory.
 For a first installation remove only the extracted directory and downloaded files.
 Keep existing installations intact. Corrections ship under new version tags.
 
-Keep the ten binaries together. Use absolute paths when a command name is already
+Keep the eleven binaries together. Use absolute paths when a command name is already
 installed. The demo changes no shell configuration. Use fresh paths for plans,
 locks, pinned helpers and backups. Never point a new tool at a running session's
 state or replace a skill while another program is updating it.

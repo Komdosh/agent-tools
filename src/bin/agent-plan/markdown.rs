@@ -1,0 +1,141 @@
+use super::*;
+use std::fmt::Write as _;
+
+pub(super) fn batch(bytes: &[u8]) -> Result<Vec<Vec<String>>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8")?;
+    if text.contains('\0') {
+        return Err("NUL in batch");
+    }
+    text.lines()
+        .filter(|s| !s.trim().is_empty())
+        .map(|line| {
+            // A hash in an issue ID is data, never a shell comment.
+            let words = shlex::split(&line.replace('#', "\0")).ok_or("Malformed shell quoting")?;
+            Ok(words.into_iter().map(|s| s.replace('\0', "#")).collect())
+        })
+        .collect()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "&#124;")
+}
+
+fn label(plan: &Plan, item: &Item) -> &'static str {
+    match &item.state {
+        State::Pending(_) if plan.ready(item) => "ready",
+        State::Pending(_) => "waiting",
+        State::Active { .. } => "active",
+        State::Verified(_) => "verified",
+        State::Blocked(_) => "blocked",
+        State::Retired(_) => "retired",
+    }
+}
+
+fn signature(body: &str) -> String {
+    format!("<!-- agent-plan markdown v1 {:x} -->", Sha256::digest(body))
+}
+
+pub(super) fn current(view: &Path, has_plan: bool) -> Result<Option<String>> {
+    if !safe_path(view) {
+        return Err("Unsafe view");
+    }
+    if !view.try_exists().map_err(|_| "Cannot inspect view")? {
+        return Ok(None);
+    }
+    let text = String::from_utf8(read_file(view).ok_or("Cannot read view")?)
+        .map_err(|_| "Invalid view")?;
+    let (marker, body) = text.split_once('\n').ok_or("Unrecognized view")?;
+    if !has_plan || marker != signature(body) {
+        return Err("Edited or unrelated view, or missing plan");
+    }
+    Ok(Some(text))
+}
+
+pub(super) fn render(plan: &Plan, progress: &str) -> String {
+    let mut body = format!(
+        "## TODO\n\n**{progress}**\n\n| ID | Priority | Status | Result | Check | Weight | After | Owner | Evidence or reason | Attempt |\n{}|\n",
+        "|---".repeat(10)
+    );
+    let mut items: Vec<_> = plan.items.iter().collect();
+    items.sort_by_key(|(_, i)| i.priority);
+    for (id, i) in items {
+        let (note, attempt) = match &i.state {
+            State::Pending(s) => (s.as_deref().unwrap_or("-"), "-"),
+            State::Active { token, .. } => ("-", token.as_str()),
+            State::Verified(s) | State::Blocked(s) | State::Retired(s) => (s.as_str(), "-"),
+        };
+        let deps = if i.after.is_empty() {
+            "-".into()
+        } else if i.after.len() == 1 && i.after.contains("-") {
+            "&#45;".into()
+        } else {
+            i.after.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
+        writeln!(
+            body,
+            "| {id} | P{} | {} | {} | {} | {} | {deps} | {} | {} | {attempt} |",
+            i.priority,
+            label(plan, i),
+            escape(&i.result),
+            escape(&i.check),
+            i.weight,
+            escape(i.assigned.as_deref().unwrap_or("-")),
+            escape(note)
+        )
+        .unwrap();
+    }
+    if let Some(proof) = &plan.acceptance {
+        writeln!(body, "\nPASS {}", escape(proof)).unwrap();
+    }
+    format!("{}\n{body}", signature(&body))
+}
+
+pub(super) fn summary(
+    plan: &Plan,
+    previous: &Plan,
+    commands: &[Vec<String>],
+    progress: &str,
+    stale: &Ids,
+) -> String {
+    let mut out = format!("{progress}\n");
+    if commands.is_empty() {
+        return out;
+    }
+    let mut changed = vec![];
+    let mut unblocked = vec![];
+    for (key, item) in &plan.items {
+        let old = previous.items.get(key);
+        let prior = old.map(|i| label(previous, i));
+        let current = label(plan, item);
+        if old != Some(item) || prior != Some(current) {
+            changed.push(key.as_str());
+        }
+        if matches!(prior, Some("waiting" | "blocked")) && current == "ready" {
+            unblocked.push(key.as_str())
+        }
+    }
+    for (name, list) in [
+        ("changed", changed),
+        ("unblocked", unblocked),
+        ("stale", stale.iter().map(String::as_str).collect()),
+    ] {
+        out.push_str(name);
+        for id in list {
+            write!(out, " {id}").unwrap();
+        }
+        out.push('\n');
+    }
+    let mut seen = BTreeSet::new();
+    for cmd in commands {
+        if cmd[0] == "start"
+            && seen.insert(&cmd[1])
+            && let State::Active { token, .. } = &plan.items[&cmd[1]].state
+        {
+            writeln!(out, "attempt {} {token}", cmd[1]).unwrap();
+        }
+    }
+    out
+}

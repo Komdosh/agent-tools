@@ -21,7 +21,7 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 
 fn pin(target: &Path) -> io::Result<()> {
     let target = &target.components().collect::<std::path::PathBuf>();
-    let source = env::current_exe()?;
+    let source = env::current_exe()?.canonicalize()?;
     let files = TOOLS.map(|tool| read(&source.with_file_name(tool)));
     let [lock, plan] = files;
     let pair = [lock?, plan?];

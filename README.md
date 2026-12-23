@@ -1,6 +1,6 @@
 # Agent Tools
 
-Ten native commands help coding agents find local workflows, coordinate work and check results.
+Eleven native commands help coding agents find local workflows, coordinate work and check results.
 They run locally on macOS and Linux. No model key or service is required.
 
 ## Plan and run work
@@ -11,6 +11,7 @@ They run locally on macOS and Linux. No model key or service is required.
 | [agent-workspace](docs/workflow.md#agent-workspace) | Locate checkout instructions and named workflows without loading their contents. |
 | [agent-pin](docs/pin.md) | Freeze the lock and plan executables for an ongoing task. |
 | [agent-plan](docs/plan.md) | Track dependencies, assignment attempts and acceptance across sessions. |
+| [agent-session](docs/session.md) | Pin a task and keep a Markdown checklist with compact updates. |
 | [agent-lock](docs/lock.md) | Claim a set of resources or hold them while a command runs. |
 | [agent-skills](docs/skills.md) | Preview and merge a local skill update while preserving edits and a recovery copy. |
 | [agent-check](docs/workflow.md#agent-check) | Run all three evidence commands once and retain private records. |

@@ -57,3 +57,10 @@ and replace the file atomically with owner-only permissions. Keep other writers
 and secrets out of the directory. A checksum detects accidental edits.
 Only dedicated agent-plan v1 files are supported. Existing documents and
 other tools' plans are left untouched.
+
+## Markdown output
+
+Use [agent-session](session.md) to pin the tools for a fresh task. For standalone
+use, run `agent-plan --markdown work.plan COMMAND` in a dedicated directory.
+This selects a separate state format, a generated work.md, P1 on add and
+shell-quoted lines for batch. Keep using the selected mode for the whole plan.

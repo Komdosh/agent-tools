@@ -1,3 +1,5 @@
+#[path = "agent-plan/markdown.rs"]
+mod markdown;
 use agent_tools::{brief, emit, read_file, safe_path, set_brief};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,6 +14,8 @@ use std::{
 
 const TOOL: &str = "agent-plan";
 const HELP: &str = "agent-plan FILE COMMAND [--brief]
+agent-plan --markdown FILE.plan COMMAND
+Markdown mode writes FILE.md and accepts one shell-quoted command per batch line.
 add ID RESULT CHECK WEIGHT [DEPENDENCY ...]    WEIGHT 1..100
 priority ID P0..P9 | after ID [DEPENDENCY ...]
 start ID OWNER | verify ID TOKEN EVIDENCE
@@ -24,7 +28,7 @@ Exit 0 success, 2 invalid input or storage error, 3 unfinished check.";
 type Result<T> = std::result::Result<T, &'static str>;
 type Ids = BTreeSet<String>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum State {
     Pending(Option<String>),
@@ -34,7 +38,7 @@ enum State {
     Retired(String),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
     result: String,
@@ -43,9 +47,11 @@ struct Item {
     priority: u8,
     after: Ids,
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     items: BTreeMap<String, Item>,
@@ -102,7 +108,7 @@ impl Plan {
         let id = *id;
         if let ("finish", "PASS", [evidence]) = (*op, id, rest) {
             if !self.complete()
-                || *evidence == "-"
+                || evidence.trim() == "-"
                 || self
                     .items
                     .values()
@@ -143,6 +149,7 @@ impl Plan {
                         priority: 5,
                         after: dependencies(deps)?,
                         state: State::Pending(None),
+                        assigned: None,
                     },
                 );
                 false
@@ -165,7 +172,7 @@ impl Plan {
                 i.after = next;
                 true
             }
-            ("start", [owner], Some(i)) if *owner != "-" => {
+            ("start", [owner], Some(i)) if owner.trim() != "-" => {
                 if let State::Active { owner: current, .. } = &i.state {
                     if current == owner {
                         return Ok(());
@@ -180,7 +187,7 @@ impl Plan {
                 };
                 false
             }
-            ("verify", [attempt, evidence], Some(i)) if *evidence != "-" => {
+            ("verify", [attempt, evidence], Some(i)) if evidence.trim() != "-" => {
                 if !matches!(&i.state, State::Active{token,..} if token == attempt) {
                     return Err("Stale or unknown attempt");
                 }
@@ -242,13 +249,14 @@ impl Plan {
     }
 }
 
-fn encode(plan: &Plan) -> Result<Vec<u8>> {
+fn encode(plan: &Plan, md: bool) -> Result<Vec<u8>> {
     let data = serde_json::to_string(plan).map_err(|_| "Cannot encode plan")?;
-    let bytes = format!(
-        "agent-plan-v1 {:x}\n{data}\n",
-        Sha256::digest(data.as_bytes())
-    )
-    .into_bytes();
+    let header = if md {
+        "agent-markdown-v1"
+    } else {
+        "agent-plan-v1"
+    };
+    let bytes = format!("{header} {:x}\n{data}\n", Sha256::digest(data.as_bytes())).into_bytes();
     if bytes.len() > 1_048_576 {
         return Err("Plan exceeds 1 MiB");
     }
@@ -275,13 +283,16 @@ fn save(file: &Path, parent: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
+fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
     let [path, op, rest @ ..] = args else {
         return Err("Expected FILE COMMAND");
     };
     let file = Path::new(path);
     if !safe_path(file) || file.file_name().is_none() {
         return Err("Unsafe plan path");
+    }
+    if md && file.extension().is_none_or(|x| x != "plan") {
+        return Err("Use a .plan file");
     }
     let commands = match op.as_str() {
         "show" | "check" if rest.is_empty() => vec![],
@@ -291,8 +302,11 @@ fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
                 .take(1_048_577)
                 .read_to_end(&mut data)
                 .map_err(|_| "Cannot read batch")?;
-            let batch: Vec<Vec<String>> =
-                serde_json::from_slice(&data).map_err(|_| "Expected JSON argument arrays")?;
+            let batch: Vec<Vec<String>> = if md {
+                markdown::batch(&data)?
+            } else {
+                serde_json::from_slice(&data).map_err(|_| "Expected JSON argument arrays")?
+            };
             if data.len() > 1_048_576 || batch.is_empty() || batch.len() > 1024 {
                 return Err("Invalid batch size");
             }
@@ -307,14 +321,21 @@ fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
     // The directory stays stable across atomic replacements of the plan.
     let directory = File::open(parent).map_err(|_| "Cannot open plan directory")?;
     directory.lock().map_err(|_| "Cannot lock plan directory")?;
-    let mut plan = if file.try_exists().map_err(|_| "Cannot inspect plan")? {
+    let exists = file.try_exists().map_err(|_| "Cannot inspect plan")?;
+    let view = file.with_extension("md");
+    let old_view = if md {
+        markdown::current(&view, exists)?
+    } else {
+        None
+    };
+    let mut plan = if exists {
         let bytes = read_file(file).ok_or("Cannot read plan")?;
         let body = bytes
             .splitn(2, |&b| b == b'\n')
             .nth(1)
             .ok_or("Unknown plan format")?;
         let plan: Plan = serde_json::from_slice(body).map_err(|_| "Invalid plan")?;
-        if encode(&plan)? != bytes {
+        if encode(&plan, md)? != bytes {
             return Err("Unrecognized or edited plan");
         }
         plan
@@ -323,9 +344,26 @@ fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
     } else {
         Plan::default()
     };
+    let previous = (md && !commands.is_empty()).then(|| plan.clone());
     let mut stale = Ids::new();
     for command in &commands {
+        if md
+            && command
+                .iter()
+                .any(|a| a.contains(['\n', '\r', '\0']) || a.contains("<!--") || a == "--brief")
+        {
+            return Err("Invalid Markdown field");
+        }
         plan.apply(command, &mut stale)?;
+        if md {
+            match command[0].as_str() {
+                "start" => {
+                    plan.items.get_mut(&command[1]).unwrap().assigned = Some(command[2].clone())
+                }
+                "add" => plan.items.get_mut(&command[1]).unwrap().priority = 1,
+                _ => (),
+            }
+        }
     }
     let mut total = 0;
     let mut verified = 0;
@@ -357,14 +395,44 @@ fn run(args: &[String]) -> Result<(u8, serde_json::Value)> {
     } else {
         ((100 * passed + weight / 2) / weight.max(1)).min(99)
     };
+    let code = if op == "check" && !finished { 3 } else { 0 };
+    if md {
+        let progress = format!("{percent}% · {verified}/{total} verified");
+        let text = markdown::render(&plan, &progress);
+        if markdown::current(&view, exists)? != old_view {
+            return Err("View changed during update");
+        }
+        if !commands.is_empty() {
+            save(file, parent, &encode(&plan, md)?)?;
+        }
+        if old_view.as_ref() != Some(&text) {
+            save(&view, parent, text.as_bytes())
+                .map_err(|_| "Plan saved but view failed. Run show before retrying.")?;
+        }
+        if op == "show" {
+            print!("{text}");
+        } else {
+            print!(
+                "{}",
+                markdown::summary(
+                    &plan,
+                    previous.as_ref().unwrap_or(&plan),
+                    &commands,
+                    &progress,
+                    &stale
+                )
+            );
+        }
+        return Ok((code, serde_json::Value::Null));
+    }
     let mut data = json!({"percent":percent,"verified":verified,"total":total,"attempts":attempts,"ready":ready,"finished":finished,"stale":stale});
     if !brief() || op == "show" {
         data["plan"] = json!(plan);
     }
     if !commands.is_empty() {
-        save(file, parent, &encode(&plan)?)?;
+        save(file, parent, &encode(&plan, md)?)?;
     }
-    Ok((if op == "check" && !finished { 3 } else { 0 }, data))
+    Ok((code, data))
 }
 
 fn main() {
@@ -380,11 +448,16 @@ fn main() {
         println!("{TOOL} {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if args.last().is_some_and(|s| s == "--brief") {
+    let md = args.first().is_some_and(|s| s == "--markdown");
+    if md {
+        args.remove(0);
+    }
+    if !md && args.last().is_some_and(|s| s == "--brief") {
         args.pop();
         set_brief();
     }
-    match run(&args) {
+    match run(&args, md) {
+        Ok((code, _)) if md => std::process::exit(code.into()),
         Ok((code, data)) => emit(TOOL, code, data, vec![], json!([])),
         Err(error) => emit(TOOL, 2, json!({}), vec![error.into()], json!([])),
     }
