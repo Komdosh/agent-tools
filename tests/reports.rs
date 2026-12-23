@@ -140,3 +140,57 @@ fn attribute_outcomes_and_empty_selection() {
     .unwrap();
     run(p, &["--input", "t.xml"], 2);
 }
+#[test]
+fn suite_and_case_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for (xml, code, failed) in [
+        (
+            r#"<testsuite status="failed"><testcase name="ok"/></testsuite>"#,
+            2,
+            0,
+        ),
+        (
+            r#"<testsuite><testcase name="ok"/><testsuite result="failed"/></testsuite>"#,
+            2,
+            0,
+        ),
+        (
+            r#"<testsuite><testcase name="good"/><testcase name="bad" outcome="failed"/></testsuite>"#,
+            1,
+            1,
+        ),
+        (
+            r#"<testsuite outcome="unknown"><testcase name="ok"/></testsuite>"#,
+            2,
+            0,
+        ),
+        (
+            r#"<testsuite outcome="failed"><testcase name="bad"><failure/></testcase></testsuite>"#,
+            1,
+            1,
+        ),
+        (
+            r#"<testsuite><testcase name="bad" status="passed" result="failed"/></testsuite>"#,
+            2,
+            1,
+        ),
+        (
+            r#"<testsuite tests="2" disabled="0" skipped="1"><testcase name="ok"/><testcase name="slow"><skipped/></testcase></testsuite>"#,
+            0,
+            0,
+        ),
+        (
+            r#"<testsuite tests="3" disabled="1" skipped="1"><testcase name="ok"/><testcase name="slow"><skipped/></testcase><testcase name="off" status="disabled"/></testsuite>"#,
+            0,
+            0,
+        ),
+    ] {
+        fs::write(p.join("t.xml"), xml).unwrap();
+        let data = &run(p, &["--input", "t.xml"], code)["data"];
+        assert_eq!(data["failed"], failed);
+        if failed == 1 {
+            assert_eq!(data["failures"][0]["name"], "bad");
+        }
+    }
+}

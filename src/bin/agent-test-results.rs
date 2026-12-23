@@ -98,6 +98,33 @@ impl Reports {
             self.failures.push(json!({"source":self.source,"suite":label(suite),"class":label(class),"name":label(name),"locator":locator,"kind":kind}));
         }
     }
+    fn declared_outcome(&mut self, n: Node<'_, '_>) -> Option<usize> {
+        let mut declared = None;
+        for attr in ["status", "result", "outcome"] {
+            let Some(value) = n.attribute(attr) else {
+                continue;
+            };
+            let state = match value.to_ascii_lowercase().as_str() {
+                "run" | "completed" => continue,
+                "passed" | "pass" | "success" => 0,
+                "failed" | "failure" | "fail" => 1,
+                "error" => 2,
+                "notrun" | "disabled" | "skipped" | "ignored" | "suppressed" => 3,
+                _ => {
+                    self.reject("unknown outcome");
+                    continue;
+                }
+            };
+            if declared.is_some_and(|prev| prev != state) {
+                self.reject("conflicting outcomes");
+                if !matches!(state, 1 | 2) {
+                    continue;
+                }
+            }
+            declared = Some(state);
+        }
+        declared
+    }
     fn junit(&mut self, bytes: &[u8]) -> Option<()> {
         let doc = Document::parse_with_options(
             std::str::from_utf8(bytes).ok()?,
@@ -112,7 +139,7 @@ impl Reports {
             return None;
         }
         let mut seen = BTreeSet::new();
-        let mut totals = vec![[0usize; 4]; 1];
+        let mut totals = vec![[0usize; 5]; 1];
         let mut stack = vec![(root, false)];
         while let Some((n, closing)) = stack.pop() {
             if !closing {
@@ -131,16 +158,32 @@ impl Reports {
                     if totals.len() > 64 || (n != root && !suite(n.parent()?)) {
                         return None;
                     }
-                    totals.push([0; 4]);
+                    totals.push([0; 5]);
                 }
                 true if suite(n) => {
                     let counts = totals.pop()?;
+                    let consistent = match self.declared_outcome(n) {
+                        Some(0) => counts[0] > 0 && counts[1] + counts[2] == 0,
+                        Some(1) => counts[1] + counts[2] > 0,
+                        Some(2) => counts[2] > 0,
+                        Some(3) => counts[3] > 0 && counts[..3] == [0; 3],
+                        _ => true,
+                    };
+                    if !consistent {
+                        self.reject("suite outcome disagrees with cases");
+                    }
+                    // Disabled cases are a subset of skipped cases in the public totals.
+                    let skipped = if n.has_attribute("disabled") {
+                        counts[3] - counts[4]
+                    } else {
+                        counts[3]
+                    };
                     for (attr, count) in [
-                        ("tests", counts.iter().sum()),
+                        ("tests", counts[..4].iter().sum()),
                         ("failures", counts[1]),
                         ("errors", counts[2]),
-                        ("skipped", counts[3]),
-                        ("disabled", counts[3]),
+                        ("skipped", skipped),
+                        ("disabled", counts[4]),
                     ] {
                         if let Some(raw) = n.attribute(attr)
                             && raw.parse::<usize>().ok() != Some(count)
@@ -197,32 +240,23 @@ impl Reports {
                         outcome = result;
                         kind = tag;
                     }
-                    let mut declared = None;
-                    for attr in ["status", "result"] {
-                        let Some(value) = n.attribute(attr) else {
-                            continue;
-                        };
-                        let state = match value.to_ascii_lowercase().as_str() {
-                            "run" | "completed" => continue,
-                            "passed" | "pass" | "success" => 0,
-                            "failed" | "failure" | "fail" => 1,
-                            "error" => 2,
-                            "notrun" | "disabled" | "skipped" | "ignored" | "suppressed" => 3,
-                            _ => {
-                                self.reject("unknown case outcome");
-                                continue;
-                            }
-                        };
-                        if declared.is_some_and(|prev| prev != state)
-                            || (outcome != 0 && outcome != state)
-                        {
+                    let declared = self.declared_outcome(n);
+                    if let Some(state) = declared {
+                        if outcome != 0 && outcome != state {
                             self.reject("conflicting case outcomes");
                         }
-                        declared = Some(state);
                         if outcome == 0 || (outcome == 3 && matches!(state, 1 | 2)) {
                             outcome = state;
                             kind = ["pass", "failure", "error", "skipped"][state];
                         }
+                    }
+                    if outcome == 3
+                        && ["status", "result", "outcome"].iter().any(|&attr| {
+                            n.attribute(attr)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("disabled"))
+                        })
+                    {
+                        totals.last_mut()?[4] += 1;
                     }
                     totals.last_mut()?[outcome] += 1;
                     self.record(outcome, group, class, name, n.range().start, kind);

@@ -11,6 +11,10 @@ once toward its suite and all ancestor declarations. The global total counts eac
 Failures and errors both increase `failed`. Each embedded `flakyFailure`, `flakyError`,
 `rerunFailure` or `rerunError` adds a failed attempt to the global total, even if the
 final attempt passed. Suite declarations describe final case outcomes.
+The reader checks `status`, `result` and `outcome` on cases and suites. Unknown
+values and contradictions invalidate the report. When a suite declares both
+`disabled` and `skipped`, disabled cases need an explicit `disabled` outcome
+and count separately. The public `skipped` total includes both groups.
 
 Repeated paths count once. Distinct files count separately, even across tasks with the
 same suite names. Within a file, repeated suite, class and case name combinations can
