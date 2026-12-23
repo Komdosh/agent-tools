@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent evidence observations v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "observations"],
+  "$defs": {
+    "id": {"type":"string", "pattern":"^[A-Za-z0-9_.:-]{1,128}$"},
+    "digest": {"type":"string", "pattern":"^sha256:[0-9a-f]{64}$"}
+  },
+  "properties": {
+    "schema_version": {"const":1},
+    "observations": {
+      "type":"array", "maxItems":512,
+      "items":{
+        "type":"object", "unevaluatedProperties":false,
+        "required":["source","run_id","revision","target","at","check"],
+        "properties":{
+          "source":{"$ref":"#/$defs/id"},
+          "run_id":{"$ref":"#/$defs/id"},
+          "revision":{"type":"string", "pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"},
+          "target":{"$ref":"#/$defs/id"},
+          "at":{"type":"string", "format":"date-time"},
+          "url":{"type":"string", "pattern":"^https?://\\S+$", "maxLength":2048}
+        },
+        "oneOf":[
+          {"required":["exit_code"],"properties":{"check":{"const":"ci"},"exit_code":{"type":"integer","minimum":0,"maximum":255}}},
+          {"required":["merged"],"properties":{"check":{"const":"merge"},"merged":{"type":"boolean"}}},
+          {"required":["digest"],"properties":{"check":{"const":"artifact"},"digest":{"$ref":"#/$defs/digest"}}},
+          {"required":["digest","healthy"],"properties":{"check":{"const":"deployment"},"digest":{"$ref":"#/$defs/digest"},"healthy":{"type":"boolean"}}},
+          {"required":["digest","endpoint","field","status_code","present"],"properties":{
+            "check":{"const":"http"},
+            "digest":{"$ref":"#/$defs/digest"},
+            "endpoint":{"type":"string", "pattern":"^/[A-Za-z0-9/_.-]{0,255}$"},
+            "field":{"$ref":"#/$defs/id"},
+            "status_code":{"type":"integer","minimum":100,"maximum":599},
+            "present":{"type":"boolean"}
+          }}
+        ]
+      }
+    }
+  }
+}

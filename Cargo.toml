@@ -1,0 +1,18 @@
+[package]
+name = "agent-tools"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+roxmltree = "0.21"
+sha2 = "0.10"
+wait-timeout = "0.2"
+libc = "0.2"
+time = { version = "0.3", features = ["parsing"] }
+
+[dev-dependencies]
+tempfile = "3"

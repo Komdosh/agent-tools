@@ -1,0 +1,470 @@
+use agent_tools::*;
+use roxmltree::{Document, Node, ParsingOptions};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+const TOOL: &str = "agent-test-results";
+const HELP: &str = "Summarize local JUnit XML files or Gradle report directories recursively.
+Example: agent-test-results --input reports --run-manifest run.json --limit 5
+Pass XCTest JSON or a macOS .xcresult bundle explicitly (requires Xcode for bundles).
+Repeat --input to combine tasks. Counts alone cannot prove freshness.
+Use sorted source numbers and byte offsets to locate failures. See docs/reports.md.";
+
+#[derive(Default)]
+struct Reports {
+    counts: [usize; 4],
+    failures: Vec<Value>,
+    warnings: BTreeSet<String>,
+    invalid: bool,
+    limit: usize,
+    source: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct Export {
+    #[serde(rename = "testNodes")]
+    nodes: Vec<TestNode>,
+}
+#[derive(serde::Deserialize)]
+struct TestNode {
+    #[serde(rename = "nodeType")]
+    kind: String,
+    name: String,
+    result: Option<String>,
+    #[serde(default)]
+    children: Vec<TestNode>,
+}
+impl Reports {
+    fn xctest(&mut self, bytes: &[u8]) -> Option<()> {
+        let export: Export = serde_json::from_slice(bytes).ok()?;
+        self.visit(&export.nodes, "", &mut 0)
+    }
+    fn visit(&mut self, nodes: &[TestNode], group: &str, position: &mut usize) -> Option<()> {
+        for node in nodes {
+            let before = self.counts[1];
+            let group = if node.kind == "Test Suite" {
+                &node.name
+            } else {
+                group
+            };
+            let result = node.result.as_deref();
+            if node.name.is_empty() {
+                return None;
+            }
+            if node.kind == "Test Case" {
+                let outcome = match result? {
+                    "Passed" | "Expected Failure" => 0,
+                    "Failed" => 1,
+                    "Skipped" => 3,
+                    _ => return None,
+                };
+                self.record(outcome, group, "", &node.name, *position, "XCTest");
+                *position += 1;
+            } else if matches!(node.kind.as_str(), "Repetition" | "Test Case Run") {
+                self.warn("XCTest repetitions require separate exports");
+            }
+            self.visit(&node.children, group, position)?;
+            if result == Some("Failed") && self.counts[1] == before && node.kind != "Test Case" {
+                self.reject("XCTest failure without a failed case")
+            }
+        }
+        Some(())
+    }
+
+    fn warn(&mut self, reason: &str) {
+        self.warnings
+            .insert(format!("source {}: {reason}", self.source));
+    }
+    fn reject(&mut self, reason: &str) {
+        self.invalid = true;
+        self.warn(reason);
+    }
+    fn record(
+        &mut self,
+        outcome: usize,
+        suite: &str,
+        class: &str,
+        name: &str,
+        locator: usize,
+        kind: &str,
+    ) {
+        self.counts[outcome] += 1;
+        if matches!(outcome, 1 | 2) && self.failures.len() < self.limit {
+            let label = |s: &str| s.chars().take(128).collect::<String>();
+            self.failures.push(json!({"source":self.source,"suite":label(suite),"class":label(class),"name":label(name),"locator":locator,"kind":kind}));
+        }
+    }
+    fn junit(&mut self, bytes: &[u8]) -> Option<()> {
+        let doc = Document::parse_with_options(
+            std::str::from_utf8(bytes).ok()?,
+            ParsingOptions {
+                nodes_limit: 500000,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+        let root = doc.root_element();
+        if !matches!(root.tag_name().name(), "testsuite" | "testsuites") {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut totals = vec![[0usize; 4]; 1];
+        let mut stack = vec![(root, false)];
+        while let Some((n, closing)) = stack.pop() {
+            if !closing {
+                if suite(n) {
+                    stack.push((n, true))
+                }
+                stack.extend(
+                    n.children()
+                        .rev()
+                        .filter(Node::is_element)
+                        .map(|child| (child, false)),
+                );
+            }
+            match closing {
+                false if suite(n) => {
+                    if totals.len() > 64 || (n != root && !suite(n.parent()?)) {
+                        return None;
+                    }
+                    totals.push([0; 4]);
+                }
+                true if suite(n) => {
+                    let counts = totals.pop()?;
+                    for (attr, count) in [
+                        ("tests", counts.iter().sum()),
+                        ("failures", counts[1]),
+                        ("errors", counts[2]),
+                        ("skipped", counts[3]),
+                        ("disabled", counts[3]),
+                    ] {
+                        if let Some(raw) = n.attribute(attr)
+                            && raw.parse::<usize>().ok() != Some(count)
+                        {
+                            self.reject("suite counts disagree with cases");
+                        }
+                    }
+                    for (sum, count) in totals.last_mut()?.iter_mut().zip(counts) {
+                        *sum += count
+                    }
+                }
+                false if n.has_tag_name("testcase") => {
+                    let parent = n.parent()?;
+                    if !suite(parent) {
+                        return None;
+                    }
+                    let group = parent.attribute("name").unwrap_or("");
+                    let class = n.attribute("classname").unwrap_or("");
+                    let name = n.attribute("name").filter(|s| !s.trim().is_empty())?;
+                    if !seen.insert((group, class, name)) {
+                        self.warn("duplicate case identity")
+                    }
+                    let mut outcome = 0;
+                    let mut kind = "pass";
+                    for child in n.children().filter(Node::is_element) {
+                        let tag = child.tag_name().name();
+                        let result = match tag {
+                            "failure" => 1,
+                            "error" => 2,
+                            "skipped" => 3,
+                            "flakyFailure" | "flakyError" | "rerunFailure" | "rerunError" => {
+                                self.record(
+                                    if tag.ends_with("Error") { 2 } else { 1 },
+                                    group,
+                                    class,
+                                    name,
+                                    child.range().start,
+                                    tag,
+                                );
+                                continue;
+                            }
+                            "properties" | "system-out" | "system-err" => continue,
+                            _ => {
+                                self.reject("unsupported case element");
+                                continue;
+                            }
+                        };
+                        if outcome != 0 {
+                            self.reject("multiple outcomes");
+                            if result == 3 {
+                                continue;
+                            }
+                        }
+                        outcome = result;
+                        kind = tag;
+                    }
+                    let mut declared = None;
+                    for attr in ["status", "result"] {
+                        let Some(value) = n.attribute(attr) else {
+                            continue;
+                        };
+                        let state = match value.to_ascii_lowercase().as_str() {
+                            "run" | "completed" => continue,
+                            "passed" | "pass" | "success" => 0,
+                            "failed" | "failure" | "fail" => 1,
+                            "error" => 2,
+                            "notrun" | "disabled" | "skipped" | "ignored" | "suppressed" => 3,
+                            _ => {
+                                self.reject("unknown case outcome");
+                                continue;
+                            }
+                        };
+                        if declared.is_some_and(|prev| prev != state)
+                            || (outcome != 0 && outcome != state)
+                        {
+                            self.reject("conflicting case outcomes");
+                        }
+                        declared = Some(state);
+                        if outcome == 0 || (outcome == 3 && matches!(state, 1 | 2)) {
+                            outcome = state;
+                            kind = ["pass", "failure", "error", "skipped"][state];
+                        }
+                    }
+                    totals.last_mut()?[outcome] += 1;
+                    self.record(outcome, group, class, name, n.range().start, kind);
+                }
+                false
+                    if matches!(
+                        n.tag_name().name(),
+                        "error"
+                            | "failure"
+                            | "skipped"
+                            | "flakyFailure"
+                            | "flakyError"
+                            | "rerunFailure"
+                            | "rerunError"
+                    ) && !n.parent()?.has_tag_name("testcase") =>
+                {
+                    self.reject("outcome outside case")
+                }
+                _ => {}
+            }
+        }
+        Some(())
+    }
+}
+fn suite(n: Node<'_, '_>) -> bool {
+    matches!(n.tag_name().name(), "testsuite" | "testsuites")
+}
+
+fn collect(
+    path: &Path,
+    depth: usize,
+    files: &mut BTreeSet<PathBuf>,
+    budget: &mut usize,
+) -> Option<()> {
+    *budget = budget.checked_sub(1)?;
+    if depth > 32 || !safe_path(path) {
+        return None;
+    }
+    if path.is_dir() && !(depth == 0 && path.extension().is_some_and(|s| s == "xcresult")) {
+        for entry in std::fs::read_dir(path).ok()? {
+            collect(&entry.ok()?.path(), depth + 1, files, budget)?;
+        }
+    } else if depth == 0 || path.extension().is_some_and(|ext| ext == "xml") {
+        files.insert(
+            std::env::current_dir()
+                .ok()?
+                .join(path)
+                .components()
+                .collect(),
+        );
+        if files.len() > 512 {
+            return None;
+        }
+    }
+    Some(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    run_id: String,
+    revision: String,
+    task: String,
+    reports: Vec<Shard>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shard {
+    path: PathBuf,
+    sha256: String,
+}
+fn validate(
+    path: &Path,
+    actual: &BTreeMap<PathBuf, String>,
+    reports: &mut Reports,
+) -> Option<Value> {
+    let m: Manifest = serde_json::from_slice(&read_file(path)?).ok()?;
+    for field in [&m.run_id, &m.revision, &m.task] {
+        if field.is_empty()
+            || field.len() > 256
+            || !field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+            || field.contains("://")
+        {
+            return None;
+        }
+    }
+    if m.reports.is_empty() || m.reports.len() > 512 {
+        return None;
+    }
+    let mut expected = BTreeMap::new();
+    let cwd = std::env::current_dir().ok()?;
+    for entry in m.reports {
+        if entry.path.is_absolute()
+            || entry.path.as_os_str().is_empty()
+            || !safe_path(&entry.path)
+            || entry.sha256.len() != 64
+            || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || expected
+                .insert(cwd.join(entry.path), entry.sha256.to_ascii_lowercase())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    if &expected != actual || actual.len() != reports.source {
+        reports
+            .warnings
+            .insert("manifest: missing, unexpected or mismatched report".into());
+        return Some(Value::Null);
+    }
+    Some(json!({"run_id":m.run_id,"task":m.task,"revision":m.revision,"matched":true}))
+}
+
+fn export_bundle(path: &Path) -> Option<Vec<u8>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    capture(
+        std::process::Command::new("/usr/bin/xcrun")
+            .args(["xcresulttool", "get", "test-results", "tests", "--path"])
+            .arg(path),
+    )
+}
+fn main() {
+    let mut reports = Reports {
+        limit: 10,
+        ..Default::default()
+    };
+    let mut files = BTreeSet::new();
+    let mut budget = 10000;
+    let mut inputs = 0;
+    let mut manifest = None;
+    let mut actual = BTreeMap::new();
+    for (flag, value) in args(TOOL, HELP, &["--input", "--limit", "--run-manifest"]) {
+        match flag.as_str() {
+            "--run-manifest" => {
+                if manifest.replace(value).is_some() {
+                    invalid(TOOL)
+                }
+            }
+            "--input" => {
+                inputs += 1;
+                let mut selected = BTreeSet::new();
+                if collect(Path::new(&value), 0, &mut selected, &mut budget).is_none()
+                    || files.len() + selected.difference(&files).count() > 512
+                {
+                    reports.invalid = true;
+                    reports
+                        .warnings
+                        .insert(format!("input {inputs}: unsafe, unreadable or over limit"));
+                } else if selected.is_empty() {
+                    reports
+                        .warnings
+                        .insert(format!("input {inputs}: no reports"));
+                } else {
+                    files.extend(selected)
+                }
+            }
+            _ => {
+                reports.limit = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n <= 100)
+                    .unwrap_or_else(|| invalid(TOOL))
+            }
+        }
+    }
+    if inputs == 0 {
+        invalid(TOOL)
+    }
+    let mut sources = vec![];
+    let mut remaining = 128usize << 20;
+    for path in files {
+        reports.source += 1;
+        let mut source = json!({"id":reports.source});
+        let bundle = path.is_dir() && path.extension().is_some_and(|s| s == "xcresult");
+        let apple = bundle || path.extension().is_some_and(|s| s == "json");
+        if !path.exists() {
+            reports.warn("missing report")
+        } else if bundle && collect(&path, 1, &mut BTreeSet::new(), &mut budget).is_none() {
+            reports.reject("unsafe or excessive bundle");
+        } else if let Some(bytes) = (if bundle {
+            export_bundle(&path)
+        } else {
+            read_file(&path)
+        })
+        .filter(|b| b.len() <= remaining)
+        {
+            remaining -= bytes.len();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            source["sha256"] = json!(hash);
+            actual.insert(path, hash);
+            let before = reports.counts;
+            let parsed = if apple {
+                reports.xctest(&bytes)
+            } else {
+                reports.junit(&bytes)
+            };
+            if parsed.is_none() {
+                reports.reject("invalid report")
+            } else if reports.counts == before {
+                reports.warn("empty report")
+            }
+        } else if bundle {
+            reports.warn("Xcode xcresulttool unavailable or bundle unreadable")
+        } else {
+            reports.reject("unreadable or over limit")
+        }
+        sources.push(source);
+    }
+    let mut provenance = Value::Null;
+    if let Some(path) = manifest {
+        if let Some(binding) = validate(Path::new(&path), &actual, &mut reports) {
+            provenance = binding
+        } else {
+            reports.invalid = true;
+            reports
+                .warnings
+                .insert("manifest: invalid or unreadable".into());
+        }
+    }
+    let [passed, failures, errors, skipped] = reports.counts;
+    let failed = failures + errors;
+    if passed + failed == 0 {
+        reports.warnings.insert("no executed tests".into());
+    }
+    let code = if reports.invalid {
+        2
+    } else if failed > 0 {
+        1
+    } else if !reports.warnings.is_empty() {
+        3
+    } else {
+        0
+    };
+    emit(
+        TOOL,
+        code,
+        json!({"total":passed+failed+skipped,"passed":passed,"failed":failed,"skipped":skipped,"failures":reports.failures,"omitted":failed-reports.failures.len(),"provenance":provenance}),
+        reports.warnings.into_iter().collect(),
+        json!(sources),
+    )
+}

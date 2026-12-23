@@ -1,0 +1,142 @@
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+fn run(dir: &Path, args: &[&str], code: i32) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-test-results"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(code), "{result}");
+    for data in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(data).contains("PRIVATE"))
+    }
+    result
+}
+#[test]
+fn nested_tasks_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("module")).unwrap();
+    let xml = r#"<testsuites tests="2" failures="1" errors="1"><testsuite name="finder" tests="2"><testcase name="find[1]"><failure>PRIVATE</failure></testcase><testcase name="find[2]"><error/></testcase></testsuite></testsuites>"#;
+    fs::write(p.join("module/PRIVATE.xml"), xml).unwrap();
+    fs::write(p.join("unit.xml"),r#"<testsuite tests="1" failures="0"><testcase name="render"><flakyFailure/></testcase></testsuite>"#).unwrap();
+    let result = run(p, &["--input", ".", "--input", "module", "--limit", "1"], 1);
+    let data = &result["data"];
+    assert_eq!(data["total"], 4);
+    assert_eq!(data["failed"], 3);
+    assert_eq!(data["omitted"], 2);
+    let failure = &data["failures"][0];
+    assert_eq!(failure["suite"], "finder");
+    assert_eq!(failure["name"], "find[1]");
+    assert_eq!(failure["locator"], xml.find("<testcase").unwrap());
+    assert_eq!(result["sources"].as_array().unwrap().len(), 2);
+}
+#[test]
+fn counts_and_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (count, name, code) in [(2, "b", 0), (2, "a", 3), (3, "b", 2)] {
+        fs::write(dir.path().join("unit.xml"),format!(r#"<testsuite tests="{count}"><testcase name="a"/><testcase name="{name}"/></testsuite>"#)).unwrap();
+        run(dir.path(), &["--input", "unit.xml"], code);
+    }
+}
+#[test]
+fn incomplete_and_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let args = ["--input", "."];
+    run(p, &args, 3);
+    fs::write(
+        p.join("skip.xml"),
+        r#"<testsuite><testcase name="late"><skipped/></testcase></testsuite>"#,
+    )
+    .unwrap();
+    run(p, &args, 3);
+    fs::write(
+        p.join("ok.xml"),
+        r#"<testsuite><testcase name="ok"><system-out>PRIVATE</system-out></testcase></testsuite>"#,
+    )
+    .unwrap();
+    let bad = p.join("bad.xml");
+    for xml in ["<testsuite>", "garbage", "<testsuite tests='9'/>"] {
+        fs::write(&bad, xml).unwrap();
+        assert_eq!(run(p, &args, 2)["data"]["passed"], 1);
+    }
+    fs::File::create(&bad).unwrap().set_len(16777217).unwrap();
+    run(p, &args, 2);
+    fs::remove_file(&bad).unwrap();
+    std::os::unix::fs::symlink("ok.xml", &bad).unwrap();
+    run(p, &args, 2);
+}
+#[test]
+fn manifest_exact_match_only() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let xml = "<testsuite><testcase name='ok'/></testsuite>";
+    fs::write(p.join("ok.xml"), xml).unwrap();
+    let args = ["--input", ".", "--run-manifest", "run.json"];
+    let mut m = serde_json::json!({"run_id":"build-1","revision":"r1","task":"test","reports":[{"path":"ok.xml","sha256":format!("{:x}",Sha256::digest(xml))}]});
+    fs::write(p.join("run.json"), m.to_string()).unwrap();
+    assert_eq!(run(p, &args, 0)["data"]["provenance"]["matched"], true);
+    fs::write(p.join("ok.xml"), format!("{xml}\n")).unwrap();
+    assert!(run(p, &args, 3)["data"]["provenance"].is_null());
+    fs::write(p.join("ok.xml"), xml).unwrap();
+    m["reports"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"path":"missing.xml","sha256":"0".repeat(64)}));
+    fs::write(p.join("run.json"), m.to_string()).unwrap();
+    run(p, &args, 3);
+    fs::write(p.join("run.json"), "{").unwrap();
+    run(p, &args, 2);
+}
+#[test]
+fn xctest_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let export = r#"{"testNodes":[{"name":"ShopTests","nodeType":"Test Suite","result":"Failed","children":[{"name":"testReady()","nodeType":"Test Case","result":"Passed"},{"name":"testBusy()","nodeType":"Test Case","result":"Failed","children":[{"name":"PRIVATE","nodeType":"Failure Message"}]},{"name":"testSlow()","nodeType":"Test Case","result":"Skipped"}]}]}"#;
+    fs::write(p.join("x.json"), export).unwrap();
+    let result = run(p, &["--input", "x.json"], 1);
+    let data = &result["data"];
+    assert_eq!(data["total"], 3);
+    assert_eq!(data["passed"], 1);
+    assert_eq!(data["skipped"], 1);
+    assert_eq!(data["failed"], 1);
+    assert_eq!(data["failures"][0]["name"], "testBusy()");
+    fs::write(p.join("x.json"), export.replace("Failed", "unknown")).unwrap();
+    run(p, &["--input", "x.json"], 2);
+}
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn unavailable_xcode() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("shop.xcresult")).unwrap();
+    let result = run(dir.path(), &["--input", "shop.xcresult"], 3);
+    assert!(result["warnings"].to_string().contains("xcresulttool"));
+}
+#[test]
+fn attribute_outcomes_and_empty_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("empty")).unwrap();
+    for (attr, code) in [
+        ("status='failed'", 1),
+        ("result='failed'", 1),
+        ("result='unknown'", 2),
+        ("status='passed'", 3),
+    ] {
+        fs::write(
+            p.join("t.xml"),
+            format!("<testsuite><testcase name='case' {attr}/></testsuite>"),
+        )
+        .unwrap();
+        run(p, &["--input", "t.xml", "--input", "empty"], code);
+    }
+    fs::write(
+        p.join("t.xml"),
+        "<testsuite><testcase name='case'/><rerunError/></testsuite>",
+    )
+    .unwrap();
+    run(p, &["--input", "t.xml"], 2);
+}

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init -q --template= service
+cd service
+git -c user.name=Example -c user.email=demo@example.org commit -qm initial --allow-empty
+rev=$(git rev-parse HEAD)
+agent-context --path . >../context.json
+cd ..
+echo '<testsuite name="Shop" tests="1"><testcase name="ready"/></testsuite>' >report.xml
+hash=$(shasum -a 256 report.xml | cut -d ' ' -f1)
+cat >run.json <<JSON
+{"run_id":"demo","revision":"$rev","task":"test","reports":[{"path":"report.xml","sha256":"$hash"}]}
+JSON
+agent-test-results --input report.xml --run-manifest run.json >tests.json
+a=sha256:$(printf '%064d' 1)
+b=sha256:$(printf '%064d' 2)
+cat >criteria.json <<JSON
+{"schema_version":1,"revision":"$rev","run_id":"demo","task":"test","target":"staging","digest":"$a",
+ "since":"2026-01-01T00:00:00Z","endpoint":"/status","field":"ready","requirements":[
+ {"id":"AC-1","text":"Delivery","checks":["tests","ci","merge","artifact","deployment"]},
+ {"id":"AC-2","text":"API","checks":["http"]}]}
+JSON
+common="\"run_id\":\"demo\",\"revision\":\"$rev\",\"target\":\"staging\",\"at\":\"2026-01-02T00:00:00Z\""
+scenario() {
+	local extra='' code=0
+	if [[ $# == 3 ]]; then
+		extra=",{\"check\":\"http\",\"source\":\"sim-api\",$common,\"digest\":\"$2\",\"endpoint\":\"/status\",\"field\":\"ready\",\"status_code\":200,\"present\":$3}"
+	fi
+	cat >checks.json <<JSON
+{"schema_version":1,"observations":[
+ {"check":"ci","source":"sim-ci",$common,"exit_code":0},
+ {"check":"merge","source":"sim-merge",$common,"merged":true},
+ {"check":"artifact","source":"sim-build",$common,"digest":"$a"},
+ {"check":"deployment","source":"sim-health",$common,"digest":"$a","healthy":true}
+ $extra]}
+JSON
+	agent-evidence --requirements criteria.json --context context.json --tests tests.json --observations checks.json >result.json || code=$?
+	cat result.json
+	[[ $code == "$1" ]] || exit 1
+	if [[ -n ${CHECK_SCHEMAS:-} ]]; then python3 "$CHECK_SCHEMAS" "$1"; fi
+}
+scenario 3
+scenario 3 "$b" true
+scenario 1 "$a" false
+scenario 0 "$a" true

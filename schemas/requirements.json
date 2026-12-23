@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent evidence requirements v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "revision", "run_id", "task", "target", "digest", "since", "requirements"],
+  "$defs": {
+    "id": {"type":"string", "pattern":"^[A-Za-z0-9_.:-]{1,128}$"},
+    "label": {"type":"string", "pattern":"\\S", "maxLength":256, "not":{"pattern":"[\\u0000-\\u001f\\u007f-\\u009f]"}}
+  },
+  "properties": {
+    "schema_version": {"const":1},
+    "revision": {"type":"string", "pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "run_id": {"$ref":"#/$defs/id"},
+    "task": {"$ref":"#/$defs/id"},
+    "target": {"$ref":"#/$defs/id"},
+    "digest": {"type":"string", "pattern":"^sha256:[0-9a-f]{64}$"},
+    "since": {"type":"string", "format":"date-time"},
+    "endpoint": {"type":"string", "pattern":"^/[A-Za-z0-9/_.-]{0,255}$"},
+    "field": {"$ref":"#/$defs/id"},
+    "requirements": {
+      "type":"array", "minItems":1, "maxItems":128,
+      "items":{
+        "type":"object", "additionalProperties":false,
+        "required":["id","text","checks"],
+        "properties":{
+          "id":{"$ref":"#/$defs/id"},
+          "text":{"$ref":"#/$defs/label"},
+          "checks":{"type":"array", "uniqueItems":true, "items":{"enum":["tests","merge","ci","artifact","deployment","http"]}},
+          "not_applicable":{"$ref":"#/$defs/label"}
+        },
+        "if":{"required":["not_applicable"]},
+        "then":{"properties":{"checks":{"maxItems":0}}},
+        "else":{"properties":{"checks":{"minItems":1}}}
+      }
+    }
+  },
+  "if":{"properties":{"requirements":{"contains":{"properties":{"checks":{"contains":{"const":"http"}}}}}}},
+  "then":{"required":["endpoint","field"]}
+}
