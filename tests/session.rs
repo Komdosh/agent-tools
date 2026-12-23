@@ -48,11 +48,16 @@ fn markdown_transaction_and_resume() {
     call(dir, &["verify", "A", token, "report"], "", 0);
     call(dir, &["check"], "", 3);
     call(dir, &["finish", "PASS", "review"], "", 0);
+    call(dir, &["batch"], "priority A P0", 0);
     fs::remove_file(&view).unwrap();
     let text = call(dir, &["show"], "", 0);
     assert_eq!(text, fs::read_to_string(&view).unwrap());
+    assert!(text.contains("| A | P0 |") && text.contains("PASS review"));
     assert!(text.contains("release &#124; alpha | #123") && text.contains("| editor | report |"));
     call(dir, &["check"], "", 0);
+    call(dir, &["batch"], "reopen A changed\npriority A P2", 0);
+    call(dir, &["check"], "", 3);
+    assert!(!fs::read_to_string(&view).unwrap().contains("PASS review"));
     fs::write(&view, "manual edit").unwrap();
     call(dir, &["reopen", "A", "retry"], "", 2);
     assert_eq!(fs::read_to_string(&view).unwrap(), "manual edit");

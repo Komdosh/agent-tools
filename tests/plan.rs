@@ -66,7 +66,9 @@ fn stale_attempts_cannot_complete_work() {
     assert_eq!(call(&["check"], 3)["percent"], 99);
     call(&["finish", "PASS", "tests"], 2);
     call(&["finish", "PASS", "acceptance"], 0);
+    call(&["priority", "A", "P0"], 0);
     assert_eq!(call(&["check"], 0)["percent"], 100);
+    assert_eq!(call(&["show"], 0)["plan"]["acceptance"], "acceptance");
     assert_eq!(
         call(&["reopen", "A", "changed"], 0)["stale"],
         json!(["A", "B"])

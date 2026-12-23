@@ -38,7 +38,7 @@ Evidence strings are references. The command does not read reports or authentica
 | `retire ID REASON` | Permanently exclude the item from progress. Redirect live dependents first. |
 | `batch` | Apply an array of write commands from stdin in order. All arguments are JSON strings. A rejected command cancels the entire batch. |
 | `show` | Include the full checklist even in brief mode. |
-| `finish PASS EVIDENCE` | Require at least one live item, all live items verified and a separate acceptance reference. Changes clear acceptance. |
+| `finish PASS EVIDENCE` | Require at least one live item, all live items verified and a separate acceptance reference. Priority changes preserve acceptance. Changes to scope, dependencies or item state clear it. |
 | `check` | Exit 3 until finished. |
 
 Append `--brief` to omit the result envelope and, except for `show`, item details.

@@ -158,11 +158,8 @@ impl Plan {
                 let [b'P', digit @ b'0'..=b'9'] = p.as_bytes() else {
                     return Err("Expected P0..P9");
                 };
-                if i.priority == digit - b'0' {
-                    return Ok(());
-                }
                 i.priority = digit - b'0';
-                false
+                return Ok(());
             }
             ("after", deps, Some(i)) => {
                 let next = dependencies(deps)?;
