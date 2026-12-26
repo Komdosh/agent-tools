@@ -101,10 +101,74 @@ fn combined_preserves_failures_even_when_waived() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if code != 0 && dir != "ok" {
+            assert!(!p.join(dir).join("handoff.json").exists());
+        }
+        out
     };
     report("");
-    run("ok", 0);
-    run("ok", 2);
+    let original = run("ok", 0);
+    let occupied = run("ok", 2);
+    assert!(String::from_utf8_lossy(&occupied.stderr).contains("output already exists"));
+    let verify = |code, reason: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+            .current_dir(&p)
+            .args(["--verify", "ok"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if code == 0 {
+            assert_eq!(out.stdout, original.stdout);
+        } else {
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{out:?}"
+            );
+        }
+    };
+    let handoff = p.join("ok/handoff.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
+    assert_eq!(saved["inputs"]["checkout"], json!(repo));
+    assert_eq!(saved["inputs"]["reports"], json!(["report.xml"]));
+    assert_eq!(
+        fs::metadata(&handoff).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    verify(0, "");
+    for (name, reason) in [
+        ("repo/run", "manifest"),
+        ("repo/requirements", "criteria"),
+        ("repo/obs", "observations"),
+        ("repo/report.xml", "reports"),
+        ("ok/evidence.json", "evidence.json"),
+        ("ok/tests.exit", "tests.exit"),
+        ("ok/context.stderr", "context.stderr"),
+    ] {
+        let file = p.join(name);
+        let bytes = fs::read(&file).unwrap();
+        let mut changed = bytes.clone();
+        changed.push(b' ');
+        fs::write(&file, changed).unwrap();
+        verify(2, reason);
+        fs::write(&file, bytes).unwrap();
+    }
+    fs::rename(repo.join("report.xml"), p.join("copy.xml")).unwrap();
+    verify(2, "missing report");
+    fs::rename(p.join("copy.xml"), repo.join("report.xml")).unwrap();
+    verify(0, "");
+    git(&[
+        "-c",
+        "user.name=Demo",
+        "-c",
+        "user.email=demo@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "new",
+    ]);
+    verify(2, "revision changed");
+    git(&["checkout", "--detach", &rev]);
     run("repo/invalid", 2);
     assert!(!repo.join("invalid").exists());
     assert_eq!(
@@ -119,6 +183,17 @@ fn combined_preserves_failures_even_when_waived() {
         json!({"id":"AC","text":"Tests","checks":[],"not_applicable":"example"});
     fs::write(repo.join("requirements"), waiver.to_string()).unwrap();
     run("failed", 1);
+    report("");
+    waiver["run_id"] = json!("another-job");
+    fs::write(repo.join("requirements"), waiver.to_string()).unwrap();
+    run("waived", 0);
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+        .current_dir(&p)
+        .args(["--verify", "waived"])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("provenance"));
     for (stage, code) in [("context", "0"), ("tests", "1"), ("evidence", "0")] {
         let path = p.join("failed").join(stage);
         assert_eq!(
@@ -144,4 +219,20 @@ fn introspection_cannot_skip_a_check() {
             }
         }
     }
+}
+
+#[test]
+fn check_distinguishes_missing_reports_and_wrong_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-check"));
+    command
+        .current_dir(tmp.path())
+        .args(["audit", "criteria", "obs", "run"]);
+    let missing = command.output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing reports"));
+    let wrong = command.arg("report.xml").output().unwrap();
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("wrong checkout"));
+    assert!(!tmp.path().join("audit").exists());
 }

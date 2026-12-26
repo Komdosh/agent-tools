@@ -66,6 +66,7 @@ agent-workspace --brief >/dev/null
 for stage in context tests evidence; do
 	[[ $(cat "../audit/$stage.exit") == 0 ]]
 done
+(cd .. && agent-check --verify audit >/dev/null)
 mkdir -m 700 ../session
 agent-session ../session init >/dev/null
 agent-session ../session add A Build "Package opens" 1 >/dev/null

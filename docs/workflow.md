@@ -59,6 +59,30 @@ is invalid or takes precedence, inspect the individual records. Combined exit
 priority is invalid (2), failed (1), incomplete (3), pass (0). Invocation or I/O
 errors may leave partial records and diagnostics on stderr.
 
+### Hand off a passing check
+
+On exit 0, send QA the path to the private output directory. From any directory
+on the same trusted host, run the following with the actual path.
+
+```sh
+agent-check --verify /absolute/path/to/audit
+```
+
+The generated `handoff.json` records the checkout root and original criteria,
+observations, run manifest and report arguments. SHA-256 binds those paths,
+the three input documents and all nine stage files. The trusted manifest
+binds the individual reports. Verification rechecks the full checkout record,
+report set, digests and decision with the adjacent tools at the original root.
+It checks revision, run ID and task even when a test criterion was waived.
+It prints the original brief decision on success. A stale, missing or invalid
+handoff exits 2 with a diagnostic. Preserve the originals and collect fresh
+evidence in a new directory when needed.
+
+Use stable inputs, the same tools and trusted handoffs only. Hashes detect drift.
+They cannot authenticate the producer. Verification leaves the records untouched
+and never runs a test command from the handoff. Preserve dirty changes separately
+because checkout counts alone cannot identify their contents.
+
 These tools inspect records. Preserve runner exits and logs, reconcile retries,
 check local changes and verify live results separately. Never manufacture a run
 manifest after the fact. Check the original XML and runner log if a suite reports
