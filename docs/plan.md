@@ -18,18 +18,27 @@ agent-plan work.plan show
 agent-plan work.plan verify A "$token_a" build-report.json --brief
 agent-plan work.plan start B tester --brief
 agent-plan work.plan verify B "$token_b" example-report.json --brief
-agent-plan work.plan finish PASS acceptance.json
-agent-plan work.plan check --brief
+agent-plan work.plan finish PASS acceptance.json &&
+  agent-plan work.plan check --brief
 ```
 
 Set `token_a` and `token_b` from `attempts.A` and `attempts.B` in the corresponding
 short assignment results. Full results put these fields under `data`. Save the
 original tokens so a late reply cannot be credited to a replacement worker.
-Evidence strings are references. The command does not read reports or authenticate workers.
+Use a separate whole-task verdict identifying the tested candidate for acceptance.
+Record completion only if both `finish` and `check` exit 0. A rejected finish leaves the
+plan unchanged. If a stored verdict aliases an item report, `check` returns 3.
+
+Evidence strings are references. Relative paths start at the plan directory
+(or the task root for a Markdown session at `tasks/execution.plan`).
+Comparison trims whitespace, normalizes path components and checks file identity
+for existing aliases, including symlinks and hard links. References with a scheme
+such as `ci:run/42` are compared as text. The command does not read report contents
+or authenticate workers. A copy does not establish independent acceptance.
 
 | Command after the path | Effect |
 |---|---|
-| `add ID RESULT CHECK WEIGHT [ID ...]` | Create an item with weight 1–100. List existing prerequisites last. |
+| `add ID RESULT CHECK WEIGHT [ID ...]` | Create an item with weight 1–100. Pass existing prerequisite IDs separately, e.g. `add Ship Release Approved 1 QA REV`. |
 | `after ID [ID ...]` | Replace dependencies. Cycles are rejected. An empty list clears dependencies. |
 | `priority ID P0` | Sort ready work by P0 through P9, then by ID. Default P5. |
 | `start ID OWNER` | Assign ready work. Repeating the active owner returns the same token. Reassignment rotates it. |

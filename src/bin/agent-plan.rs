@@ -8,8 +8,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
 };
 
 const TOOL: &str = "agent-plan";
@@ -17,6 +17,7 @@ const HELP: &str = "agent-plan FILE COMMAND [--brief]
 agent-plan --markdown FILE.plan COMMAND
 Markdown mode writes FILE.md and accepts one shell-quoted command per batch line.
 add ID RESULT CHECK WEIGHT [DEPENDENCY ...]    WEIGHT 1..100
+Pass dependencies separately, e.g. add Ship Release Approved 1 QA REV
 priority ID P0..P9 | after ID [DEPENDENCY ...]
 start ID OWNER | verify ID TOKEN EVIDENCE
 block ID REASON | reopen ID REASON | retire ID REASON
@@ -25,7 +26,8 @@ batch reads a JSON array of argument arrays (strings) from stdin.
 Use a dedicated file in an existing directory. Limit 1 MiB, 1024 items.
 Exit 0 success, 2 invalid input or storage error, 3 unfinished check.";
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T, E = &'static str> = std::result::Result<T, E>;
+type Command = (usize, Vec<String>);
 type Ids = BTreeSet<String>;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -66,15 +68,61 @@ fn token() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn dependencies(args: &[&str]) -> Result<Ids> {
-    let ids: Ids = args.iter().map(|s| s.to_string()).collect();
-    if ids.len() != args.len() {
-        return Err("Duplicate dependency");
+fn dependencies(args: &[&str]) -> Result<Ids, String> {
+    let mut ids = Ids::new();
+    for &id in args {
+        if !ids.insert(id.to_string()) {
+            return Err(format!("Duplicate dependency {id:?}"));
+        }
     }
     Ok(ids)
 }
 
+// Non-file references (e.g. ci:build/42) are opaque. Reports need not exist yet.
+fn evidence_path(base: &Path, reference: &str) -> Option<PathBuf> {
+    if reference.split('/').next()?.contains(':') {
+        return None;
+    }
+    let path = base.join(reference);
+    let (mut normalized, suffix) = path
+        .ancestors()
+        .find_map(|prefix| Some((prefix.canonicalize().ok()?, path.strip_prefix(prefix).ok()?)))
+        .unwrap_or_else(|| (PathBuf::new(), path.as_path()));
+    for part in suffix.components() {
+        if part == Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(part);
+        }
+    }
+    Some(normalized)
+}
+
 impl Plan {
+    fn separate(&self, base: &Path, evidence: &str) -> bool {
+        let evidence = evidence.trim();
+        let path = evidence_path(base, evidence);
+        let metadata = path.as_ref().and_then(|p| p.metadata().ok());
+        self.items.values().all(|item| {
+            let State::Verified(proof) = &item.state else {
+                return true;
+            };
+            let proof = proof.trim();
+            if evidence == proof {
+                return false;
+            }
+            let (Some(path), Some(other)) = (&path, evidence_path(base, proof)) else {
+                return true;
+            };
+            path != &other
+                && !metadata.as_ref().is_some_and(|m| {
+                    other
+                        .metadata()
+                        .is_ok_and(|n| (m.dev(), m.ino()) == (n.dev(), n.ino()))
+                })
+        })
+    }
+
     fn ready(&self, item: &Item) -> bool {
         matches!(item.state, State::Pending(_))
             && item.after.iter().all(|id| {
@@ -94,34 +142,41 @@ impl Plan {
                 .all(|i| matches!(i.state, State::Verified(_) | State::Retired(_)))
     }
 
-    fn apply(&mut self, command: &[String], stale: &mut Ids) -> Result<()> {
+    fn apply(
+        &mut self,
+        command: &[String],
+        stale: &mut Ids,
+        base: &Path,
+        md: bool,
+    ) -> Result<(), String> {
+        if md
+            && command
+                .iter()
+                .any(|a| a.contains(['\n', '\r', '\0']) || a.contains("<!--") || a == "--brief")
+        {
+            return Err("Invalid Markdown field".into());
+        }
         if command
             .iter()
             .any(|s| s.trim().is_empty() || s.len() > 4096)
         {
-            return Err("Expected nonempty arguments up to 4096 bytes");
+            return Err("Expected nonempty arguments up to 4096 bytes".into());
         }
         let args: Vec<_> = command.iter().map(String::as_str).collect();
         let [op, id, rest @ ..] = args.as_slice() else {
-            return Err("Missing arguments");
+            return Err("Missing arguments".into());
         };
         let id = *id;
         if let ("finish", "PASS", [evidence]) = (*op, id, rest) {
-            if !self.complete()
-                || evidence.trim() == "-"
-                || self
-                    .items
-                    .values()
-                    .any(|i| matches!(&i.state, State::Verified(e) if e == evidence))
-            {
-                return Err("Verify all live items and supply separate acceptance evidence");
+            if !self.complete() || evidence.trim() == "-" || !self.separate(base, evidence) {
+                return Err("Verify all live items and supply separate acceptance evidence".into());
             }
             self.acceptance = Some(evidence.to_string());
             return Ok(());
         }
         let item = self.items.get(id);
         if item.is_some_and(|i| matches!(i.state, State::Retired(_))) {
-            return Err("Retired item");
+            return Err("Retired item".into());
         }
         let ready = item.is_some_and(|i| self.ready(i));
         let invalidate = match (*op, rest, self.items.get_mut(id)) {
@@ -138,7 +193,7 @@ impl Plan {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
                 {
-                    return Err("Invalid ID or plan full");
+                    return Err("Invalid ID or plan full".into());
                 }
                 self.items.insert(
                     id.into(),
@@ -156,7 +211,7 @@ impl Plan {
             }
             ("priority", [p], Some(i)) => {
                 let [b'P', digit @ b'0'..=b'9'] = p.as_bytes() else {
-                    return Err("Expected P0..P9");
+                    return Err("Expected P0..P9".into());
                 };
                 i.priority = digit - b'0';
                 return Ok(());
@@ -176,7 +231,7 @@ impl Plan {
                     }
                     stale.insert(id.into());
                 } else if !ready {
-                    return Err("Item is not ready");
+                    return Err("Item is not ready".into());
                 }
                 i.state = State::Active {
                     owner: owner.to_string(),
@@ -186,7 +241,7 @@ impl Plan {
             }
             ("verify", [attempt, evidence], Some(i)) if evidence.trim() != "-" => {
                 if !matches!(&i.state, State::Active{token,..} if token == attempt) {
-                    return Err("Stale or unknown attempt");
+                    return Err("Stale or unknown attempt".into());
                 }
                 i.state = State::Verified(evidence.to_string());
                 false
@@ -202,15 +257,22 @@ impl Plan {
                 };
                 true
             }
-            _ => return Err("Invalid command, duplicate or unknown item"),
+            _ => return Err("Invalid command, duplicate or unknown item".into()),
         };
         self.acceptance = None;
         if *op == "add" || *op == "after" || *op == "retire" {
             let item = &self.items[id];
-            if item.after.contains(id) || item.after.iter().any(
-                |d| !matches!(self.items.get(d),Some(i) if !matches!(i.state,State::Retired(_))),
-            ) {
-                return Err("Missing, retired or self dependency");
+            for dep in &item.after {
+                if dep == id
+                    || self
+                        .items
+                        .get(dep)
+                        .is_none_or(|i| matches!(i.state, State::Retired(_)))
+                {
+                    return Err(format!(
+                        "Missing, retired or self dependency {dep:?} for {id}. Pass IDs separately, e.g. QA REV"
+                    ));
+                }
             }
         }
         if invalidate {
@@ -222,10 +284,10 @@ impl Plan {
                         && !matches!(item.state, State::Retired(_))
                     {
                         if key == id {
-                            return Err("Dependency cycle");
+                            return Err(format!("Dependency cycle for {id}"));
                         }
                         if *op == "retire" {
-                            return Err("Redirect dependents first");
+                            return Err("Redirect dependents first".into());
                         }
                         affected.insert(key.clone());
                     }
@@ -280,16 +342,16 @@ fn save(file: &Path, parent: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
+fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
     let [path, op, rest @ ..] = args else {
-        return Err("Expected FILE COMMAND");
+        return Err("Expected FILE COMMAND".into());
     };
     let file = Path::new(path);
     if !safe_path(file) || file.file_name().is_none() {
-        return Err("Unsafe plan path");
+        return Err("Unsafe plan path".into());
     }
     if md && file.extension().is_none_or(|x| x != "plan") {
-        return Err("Use a .plan file");
+        return Err("Use a .plan file".into());
     }
     let commands = match op.as_str() {
         "show" | "check" if rest.is_empty() => vec![],
@@ -299,17 +361,22 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
                 .take(1_048_577)
                 .read_to_end(&mut data)
                 .map_err(|_| "Cannot read batch")?;
-            let batch: Vec<Vec<String>> = if md {
+            let batch: Vec<Command> = if md {
                 markdown::batch(&data)?
             } else {
-                serde_json::from_slice(&data).map_err(|_| "Expected JSON argument arrays")?
+                serde_json::from_slice::<Vec<Vec<String>>>(&data)
+                    .map_err(|e| format!("Expected JSON argument arrays at line {}", e.line()))?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, cmd)| (i + 1, cmd))
+                    .collect()
             };
             if data.len() > 1_048_576 || batch.is_empty() || batch.len() > 1024 {
-                return Err("Invalid batch size");
+                return Err("Invalid batch size".into());
             }
             batch
         }
-        _ => vec![args[1..].to_vec()],
+        _ => vec![(0, args[1..].to_vec())],
     };
     let parent = file
         .parent()
@@ -333,25 +400,33 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
             .ok_or("Unknown plan format")?;
         let plan: Plan = serde_json::from_slice(body).map_err(|_| "Invalid plan")?;
         if encode(&plan, md)? != bytes {
-            return Err("Unrecognized or edited plan");
+            return Err("Unrecognized or edited plan".into());
         }
         plan
     } else if commands.is_empty() {
-        return Err("Missing plan");
+        return Err("Missing plan".into());
     } else {
         Plan::default()
     };
     let previous = (md && !commands.is_empty()).then(|| plan.clone());
     let mut stale = Ids::new();
-    for command in &commands {
-        if md
-            && command
-                .iter()
-                .any(|a| a.contains(['\n', '\r', '\0']) || a.contains("<!--") || a == "--brief")
-        {
-            return Err("Invalid Markdown field");
-        }
-        plan.apply(command, &mut stale)?;
+    let mut base = parent
+        .canonicalize()
+        .map_err(|_| "Cannot resolve plan directory")?;
+    if md && base.ends_with("tasks") && file.ends_with("execution.plan") {
+        base.pop();
+    }
+    for (line, command) in &commands {
+        plan.apply(command, &mut stale, &base, md)
+            .map_err(|error| {
+                if *line == 0 {
+                    error
+                } else if md {
+                    format!("Batch line {line}: {error}")
+                } else {
+                    format!("Batch command {line}: {error}")
+                }
+            })?;
         if md {
             match command[0].as_str() {
                 "start" => {
@@ -386,6 +461,13 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
         }
     }
     ready.sort_by_key(|id| plan.items[*id].priority);
+    if plan
+        .acceptance
+        .as_ref()
+        .is_some_and(|e| !plan.separate(&base, e))
+    {
+        plan.acceptance = None;
+    }
     let finished = plan.acceptance.is_some() && plan.complete();
     let percent = if finished {
         100
@@ -397,7 +479,7 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value)> {
         let progress = format!("{percent}% · {verified}/{total} verified");
         let text = markdown::render(&plan, &progress);
         if markdown::current(&view, exists)? != old_view {
-            return Err("View changed during update");
+            return Err("View changed during update".into());
         }
         if !commands.is_empty() {
             save(file, parent, &encode(&plan, md)?)?;
@@ -456,6 +538,6 @@ fn main() {
     match run(&args, md) {
         Ok((code, _)) if md => std::process::exit(code.into()),
         Ok((code, data)) => emit(TOOL, code, data, vec![], json!([])),
-        Err(error) => emit(TOOL, 2, json!({}), vec![error.into()], json!([])),
+        Err(error) => emit(TOOL, 2, json!({}), vec![error], json!([])),
     }
 }

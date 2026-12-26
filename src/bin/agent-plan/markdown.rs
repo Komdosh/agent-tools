@@ -1,17 +1,23 @@
 use super::*;
 use std::fmt::Write as _;
 
-pub(super) fn batch(bytes: &[u8]) -> Result<Vec<Vec<String>>> {
+pub(super) fn batch(bytes: &[u8]) -> Result<Vec<Command>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8")?;
-    if text.contains('\0') {
-        return Err("NUL in batch");
-    }
     text.lines()
-        .filter(|s| !s.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, s)| !s.trim().is_empty())
+        .map(|(index, line)| {
+            let number = index + 1;
+            if line.contains('\0') {
+                return Err(format!("Batch line {number}: NUL in batch"));
+            }
             // A hash in an issue ID is data, never a shell comment.
-            let words = shlex::split(&line.replace('#', "\0")).ok_or("Malformed shell quoting")?;
-            Ok(words.into_iter().map(|s| s.replace('\0', "#")).collect())
+            let words = shlex::split(&line.replace('#', "\0"))
+                .ok_or_else(|| format!("Batch line {number}: Malformed shell quoting"))?;
+            Ok((
+                number,
+                words.into_iter().map(|s| s.replace('\0', "#")).collect(),
+            ))
         })
         .collect()
 }
@@ -96,7 +102,7 @@ pub(super) fn render(plan: &Plan, progress: &str) -> String {
 pub(super) fn summary(
     plan: &Plan,
     previous: &Plan,
-    commands: &[Vec<String>],
+    commands: &[Command],
     progress: &str,
     stale: &Ids,
 ) -> String {
@@ -129,7 +135,7 @@ pub(super) fn summary(
         out.push('\n');
     }
     let mut seen = BTreeSet::new();
-    for cmd in commands {
+    for (_, cmd) in commands {
         if cmd[0] == "start"
             && seen.insert(&cmd[1])
             && let State::Active { token, .. } = &plan.items[&cmd[1]].state

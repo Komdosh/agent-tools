@@ -12,6 +12,12 @@ use std::{
 
 const HELP: &str = "agent-session DIR init | COMMAND ...
 Pin a new task in a private directory. Use agent-plan commands with shell-quoted batch lines.
+add ID RESULT CHECK WEIGHT [DEPENDENCY ...]    WEIGHT 1..100
+Pass dependencies separately, e.g. add Ship Release Approved 1 QA REV
+priority ID P0..P9 | after ID [DEPENDENCY ...]
+start ID OWNER | verify ID TOKEN EVIDENCE
+block ID REASON | reopen ID REASON | retire ID REASON
+finish PASS EVIDENCE | show | check | batch
 The Markdown view is DIR/tasks/execution.md. Keep the original release for resume.";
 
 // Keep the task's pinned executables. Never mix helpers from two releases.
@@ -58,7 +64,7 @@ fn run() -> io::Result<()> {
         println!("agent-session {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if args == ["--help"] {
+    if (1..=3).contains(&args.len()) && args.last().is_some_and(|a| a == "--help") {
         println!("{HELP}");
         return Ok(());
     }

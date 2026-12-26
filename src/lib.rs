@@ -36,6 +36,24 @@ pub fn args(tool: &str, help: &str, allowed: &[&str]) -> Vec<(String, String)> {
         println!("{tool} {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0)
     }
+    if a.len() > 128 && allowed.contains(&"--input") {
+        let inputs = a.chunks(2).filter(|p| p[0] == "--input").count();
+        let rejected = if a[128] == "--input" {
+            let index = a[..128].chunks(2).filter(|p| p[0] == "--input").count() + 1;
+            format!("--input {index} of {inputs}")
+        } else {
+            format!("option 65 ({inputs} inputs)")
+        };
+        emit(
+            tool,
+            2,
+            json!({}),
+            vec![format!(
+                "{rejected} exceeds 64 option/value pairs including --run-manifest and --limit. Pass task directories instead of individual XML files (512 reports maximum)."
+            )],
+            json!([]),
+        )
+    }
     if a.len() > 128
         || a.chunks(2).any(|p| {
             p.len() != 2

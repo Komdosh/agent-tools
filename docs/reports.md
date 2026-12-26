@@ -4,6 +4,26 @@ Run `agent-test-results --input module/test-results --input other/test-results -
 Directories select XML recursively. Give explicit task directories to exclude unrelated builds.
 The reader never runs tests or clears previous output.
 
+The CLI accepts 64 option/value pairs. Each `--input`, `--run-manifest` and
+`--limit` consumes one pair. With a manifest, the 64th input exceeds the limit.
+Input numbers count `--input` arguments from one in command order. Source numbers
+refer to the deduplicated files sorted by path. Diagnostics omit file names.
+
+For Gradle, pass each task's XML directory and retain **every expected XML file**
+and its SHA-256 in the [run manifest](#binding-reports-to-a-run). Run from the
+same checkout root used for the manifest. For example, with 121 reports across
+two modules, these commands each use three pairs for the report reader.
+
+```sh
+agent-test-results --run-manifest run.json \
+  --input app/build/test-results/test --input lib/build/test-results/test
+agent-check "$fresh_output" criteria.json observations.json run.json \
+  app/build/test-results/test lib/build/test-results/test
+```
+
+Choose a fresh output directory outside the checkout for [agent-check](workflow.md#agent-check).
+It saves the reader's warnings in `tests.json` and its exit code in `tests.exit`.
+
 ## Counts and failures
 
 JUnit input uses UTF-8 XML with a `testsuite` or `testsuites` root. Each testcase counts

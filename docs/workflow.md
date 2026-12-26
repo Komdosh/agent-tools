@@ -47,8 +47,9 @@ agent-check ../audit criteria.json checks.json run.json report.xml
 Run at the checkout root with a fresh output directory under an existing trusted
 parent outside the checkout. Install all binaries together. The command runs
 [context](context.md) and [report parsing](reports.md) concurrently, then passes the
-full records to [evidence evaluation](evidence.md). Supply every report as a separate
-path relative to the checkout, matching the trusted manifest. Use stable inputs.
+full records to [evidence evaluation](evidence.md). Supply report paths or
+[Gradle task directories](reports.md) relative to the checkout, matching every
+file in the trusted manifest. Use stable inputs.
 See the [demo](../examples/demo.sh) for an offline example.
 
 The private directory contains context, tests and evidence files with suffixes

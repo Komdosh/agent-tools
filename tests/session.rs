@@ -127,3 +127,75 @@ fn upgrade_accepts_only_an_intact_pair_from_one_installed_release() {
     fs::copy(task.join("native/agent-plan"), new.join("agent-plan")).unwrap();
     assert_eq!(show().status.code(), Some(2));
 }
+
+#[test]
+fn help_and_failed_batch_are_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for args in [&["--help"][..], &["add", "--help"]] {
+        let help = call(dir, args, "", 0);
+        assert!(help.contains("add ID") && help.contains("QA REV"));
+    }
+    assert!(dir.read_dir().unwrap().next().is_none());
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    call(dir, &["init"], "", 0);
+    for (line, reason) in [
+        ("add C Ship Approved 1 QA,REV", "QA,REV"),
+        ("add C Ship Approved 1 QA Missing", "Missing"),
+        ("add C Ship Approved 1 QA QA", "Duplicate dependency"),
+        ("add C 'Bad quoting", "Malformed shell quoting"),
+    ] {
+        let error = call(dir, &["batch"], &format!("add QA Test Pass 1\n\n{line}"), 2);
+        assert!(
+            error.contains("line 3") && error.contains(reason),
+            "{error}"
+        );
+        if line.contains(',') {
+            assert!(error.contains("QA REV"));
+        }
+        assert!(!dir.join("tasks/execution.plan").exists());
+    }
+    call(
+        dir,
+        &["batch"],
+        "add QA Test Pass 1\nadd REV Review OK 1\nadd C Ship Approved 1 QA REV",
+        0,
+    );
+}
+
+#[test]
+fn final_evidence_is_relative_to_task_even_when_launched_elsewhere() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    call(dir, &["init"], "", 0);
+    let response = call(dir, &["batch"], "add Q Test Pass 1\nstart Q tester", 0);
+    let token = response.split_once("attempt Q ").unwrap().1.trim();
+    let report = dir.join("acceptance.md");
+    fs::write(&report, "item").unwrap();
+    call(dir, &["verify", "Q", token, "acceptance.md"], "", 0);
+    let state = dir.join("tasks/execution.plan");
+    let view = state.with_extension("md");
+    let before = (fs::read(&state).unwrap(), fs::read(&view).unwrap());
+    call(dir, &["finish", "PASS", report.to_str().unwrap()], "", 2);
+    let direct = Command::new(env!("CARGO_BIN_EXE_agent-plan"))
+        .current_dir(dir.join("tasks"))
+        .args(["--markdown", "execution.plan", "finish", "PASS"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(2), "{direct:?}");
+    call(
+        dir,
+        &["batch"],
+        "priority Q P0\nfinish PASS ./acceptance.md",
+        2,
+    );
+    assert_eq!(
+        before,
+        (fs::read(&state).unwrap(), fs::read(&view).unwrap())
+    );
+    assert!(call(dir, &["check"], "", 3).starts_with("99%"));
+    call(dir, &["finish", "PASS", "final.md"], "", 0);
+    call(dir, &["check"], "", 0);
+}

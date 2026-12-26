@@ -11,7 +11,8 @@ const TOOL: &str = "agent-test-results";
 const HELP: &str = "Summarize local JUnit XML files or Gradle report directories recursively.
 Example: agent-test-results --input reports --run-manifest run.json --limit 5
 Pass XCTest JSON or a macOS .xcresult bundle explicitly (requires Xcode for bundles).
-Repeat --input to combine tasks. Counts alone cannot prove freshness.
+Repeat --input to combine tasks. Maximum 64 option/value pairs, 512 reports.
+Pass task directories for large runs. Counts alone cannot prove freshness.
 Use sorted source numbers and byte offsets to locate failures. See docs/reports.md.";
 
 #[derive(Default)]
@@ -125,18 +126,18 @@ impl Reports {
         }
         declared
     }
-    fn junit(&mut self, bytes: &[u8]) -> Option<()> {
+    fn junit(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         let doc = Document::parse_with_options(
-            std::str::from_utf8(bytes).ok()?,
+            std::str::from_utf8(bytes).map_err(|_| "expected UTF-8 XML")?,
             ParsingOptions {
                 nodes_limit: 500000,
                 ..Default::default()
             },
         )
-        .ok()?;
+        .map_err(|_| "malformed XML or over 500,000 nodes")?;
         let root = doc.root_element();
         if !matches!(root.tag_name().name(), "testsuite" | "testsuites") {
-            return None;
+            return Err("expected testsuite or testsuites root");
         }
         // Intern suite names once so a long shared label is never hashed per case.
         let mut groups = HashMap::new();
@@ -157,15 +158,17 @@ impl Reports {
             }
             match closing {
                 false if suite(n) => {
-                    if active.len() >= 64 || (n != root && !suite(n.parent()?)) {
-                        return None;
+                    if active.len() >= 64
+                        || (n != root && !suite(n.parent().ok_or("missing XML parent")?))
+                    {
+                        return Err("invalid suite nesting or over 64 levels");
                     }
                     let group = n.attribute("name").unwrap_or("");
                     let next_id = groups.len();
                     active.push((group, *groups.entry(group).or_insert(next_id), [0usize; 5]));
                 }
                 true if suite(n) => {
-                    let (_, _, counts) = active.pop()?;
+                    let (_, _, counts) = active.pop().ok_or("missing suite")?;
                     let consistent = match self.declared_outcome(n) {
                         Some(0) => counts[0] > 0 && counts[1] + counts[2] == 0,
                         Some(1) => counts[1] + counts[2] > 0,
@@ -202,13 +205,17 @@ impl Reports {
                     }
                 }
                 false if n.has_tag_name("testcase") => {
-                    let parent = n.parent()?;
+                    let parent = n.parent().ok_or("missing XML parent")?;
                     if !suite(parent) {
-                        return None;
+                        return Err("testcase outside suite");
                     }
-                    let &mut (group, group_id, ref mut counts) = active.last_mut()?;
+                    let &mut (group, group_id, ref mut counts) =
+                        active.last_mut().ok_or("missing suite")?;
                     let class = n.attribute("classname").unwrap_or("");
-                    let name = n.attribute("name").filter(|s| !s.trim().is_empty())?;
+                    let name = n
+                        .attribute("name")
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("missing testcase name")?;
                     if !seen.insert((group_id, class, name)) {
                         self.warn("duplicate case identity")
                     }
@@ -279,14 +286,17 @@ impl Reports {
                             | "flakyError"
                             | "rerunFailure"
                             | "rerunError"
-                    ) && !n.parent()?.has_tag_name("testcase") =>
+                    ) && !n
+                        .parent()
+                        .ok_or("missing XML parent")?
+                        .has_tag_name("testcase") =>
                 {
                     self.reject("outcome outside case")
                 }
                 _ => {}
             }
         }
-        Some(())
+        Ok(())
     }
 }
 fn suite(n: Node<'_, '_>) -> bool {
@@ -298,28 +308,38 @@ fn collect(
     depth: usize,
     files: &mut BTreeSet<PathBuf>,
     budget: &mut usize,
-) -> Option<()> {
-    *budget = budget.checked_sub(1)?;
-    if depth > 32 || !safe_path(path) {
-        return None;
+) -> Result<(), &'static str> {
+    *budget = budget
+        .checked_sub(1)
+        .ok_or("over 10,000 filesystem entries")?;
+    if depth > 32 {
+        return Err("over 32 directory levels");
+    }
+    if !safe_path(path) {
+        return Err("symlink or parent traversal");
     }
     if path.is_dir() && !(depth == 0 && path.extension().is_some_and(|s| s == "xcresult")) {
-        for entry in std::fs::read_dir(path).ok()? {
-            collect(&entry.ok()?.path(), depth + 1, files, budget)?;
+        for entry in std::fs::read_dir(path).map_err(|_| "unreadable directory")? {
+            collect(
+                &entry.map_err(|_| "unreadable entry")?.path(),
+                depth + 1,
+                files,
+                budget,
+            )?;
         }
     } else if depth == 0 || path.extension().is_some_and(|ext| ext == "xml") {
         files.insert(
             std::env::current_dir()
-                .ok()?
+                .map_err(|_| "unreadable working directory")?
                 .join(path)
                 .components()
                 .collect(),
         );
         if files.len() > 512 {
-            return None;
+            return Err("over 512 reports");
         }
     }
-    Some(())
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -410,13 +430,16 @@ fn main() {
             "--input" => {
                 inputs += 1;
                 let mut selected = BTreeSet::new();
-                if collect(Path::new(&value), 0, &mut selected, &mut budget).is_none()
-                    || files.len() + selected.difference(&files).count() > 512
-                {
+                let result = collect(Path::new(&value), 0, &mut selected, &mut budget);
+                if let Err(reason) = result.and_then(|_| {
+                    if files.len() + selected.difference(&files).count() > 512 {
+                        Err("over 512 reports")
+                    } else {
+                        Ok(())
+                    }
+                }) {
                     reports.invalid = true;
-                    reports
-                        .warnings
-                        .insert(format!("input {inputs}: unsafe, unreadable or over limit"));
+                    reports.warnings.insert(format!("input {inputs}: {reason}"));
                 } else if selected.is_empty() {
                     reports
                         .warnings
@@ -446,7 +469,7 @@ fn main() {
         let apple = bundle || path.extension().is_some_and(|s| s == "json");
         if !path.exists() {
             reports.warn("missing report")
-        } else if bundle && collect(&path, 1, &mut BTreeSet::new(), &mut budget).is_none() {
+        } else if bundle && collect(&path, 1, &mut BTreeSet::new(), &mut budget).is_err() {
             reports.reject("unsafe or excessive bundle");
         } else if let Some(bytes) = (if bundle {
             export_bundle(&path)
@@ -461,19 +484,19 @@ fn main() {
             actual.insert(path, hash);
             let before = reports.counts;
             let parsed = if apple {
-                reports.xctest(&bytes)
+                reports.xctest(&bytes).ok_or("invalid XCTest report")
             } else {
                 reports.junit(&bytes)
             };
-            if parsed.is_none() {
-                reports.reject("invalid report")
+            if let Err(reason) = parsed {
+                reports.reject(reason)
             } else if reports.counts == before {
                 reports.warn("empty report")
             }
         } else if bundle {
             reports.warn("Xcode xcresulttool unavailable or bundle unreadable")
         } else {
-            reports.reject("unreadable or over limit")
+            reports.reject("unreadable report or over 16 MiB per file / 128 MiB per run")
         }
         sources.push(source);
     }

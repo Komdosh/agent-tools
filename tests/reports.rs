@@ -252,3 +252,42 @@ fn nested_suites_keep_identity_and_traversal_order() {
         serde_json::json!(["source 1: duplicate case identity"])
     );
 }
+
+#[test]
+fn large_gradle_run_names_first_rejected_input_and_accepts_directories() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let task = "module/build/test-results/test";
+    fs::create_dir_all(p.join(task)).unwrap();
+    let xml = "<testsuite><testcase name='ok'/></testsuite>";
+    let paths: Vec<_> = (1..=121)
+        .map(|i| format!("{task}/PRIVATE-{i}.xml"))
+        .collect();
+    let mut args = vec!["--run-manifest", "run.json"];
+    let mut reports = Vec::new();
+    for path in &paths {
+        fs::write(p.join(path), xml).unwrap();
+        args.extend(["--input", path]);
+        reports
+            .push(serde_json::json!({"path":path,"sha256":format!("{:x}", Sha256::digest(xml))}));
+    }
+    let manifest =
+        serde_json::json!({"run_id":"run","revision":"rev","task":"test","reports":reports});
+    fs::write(p.join("run.json"), manifest.to_string()).unwrap();
+    let error = run(p, &args, 2)["warnings"].to_string();
+    assert!(
+        error.contains("--input 64 of 121") && error.contains("directories"),
+        "{error}"
+    );
+    let result = run(p, &["--input", task, "--run-manifest", "run.json"], 0);
+    assert_eq!(result["data"]["total"], 121);
+    assert_eq!(result["data"]["provenance"]["matched"], true);
+    fs::write(p.join("PRIVATE.xml"), "<testsuite>").unwrap();
+    let result = run(p, &["--input", task, "--input", "PRIVATE.xml"], 2);
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("source 1: malformed XML")
+    );
+}

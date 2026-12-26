@@ -129,3 +129,53 @@ fn concurrent_adds_survive_and_priority_orders_ready_items() {
     let state = run(&dir, &["show"], "", 0);
     assert_eq!(state["plan"]["items"]["4"]["state"]["retired"], "duplicate");
 }
+
+#[test]
+fn acceptance_rejects_file_aliases_but_keeps_opaque_references() {
+    let dir = tempdir().unwrap();
+    let call = |args: &[&str], code| run(&dir, args, "", code);
+    let report = dir.path().join("proof");
+    let start = run(
+        &dir,
+        &["batch"],
+        r#"[["add","Q","Test","OK","1"],["start","Q","tester"]]"#,
+        0,
+    );
+    call(
+        &[
+            "verify",
+            "Q",
+            start["attempts"]["Q"].as_str().unwrap(),
+            report.to_str().unwrap(),
+        ],
+        0,
+    );
+    for alias in ["proof", " ./proof ", "missing/../proof"] {
+        call(&["finish", "PASS", alias], 2);
+    }
+    fs::write(&report, "item").unwrap();
+    fs::hard_link(&report, dir.path().join("hard")).unwrap();
+    std::os::unix::fs::symlink(&report, dir.path().join("link")).unwrap();
+    for alias in ["hard", "link"] {
+        call(&["finish", "PASS", alias], 2);
+    }
+    call(&["finish", "PASS", "other"], 0);
+    fs::hard_link(&report, dir.path().join("other")).unwrap();
+    assert_eq!(call(&["check"], 3)["percent"], 99);
+    assert_eq!(call(&["priority", "Q", "P5"], 0)["percent"], 99);
+    assert_eq!(call(&["priority", "Q", "P0"], 0)["percent"], 99);
+    call(&["reopen", "Q", "retry"], 0);
+    let next = call(&["start", "Q", "tester"], 0);
+    call(
+        &[
+            "verify",
+            "Q",
+            next["attempts"]["Q"].as_str().unwrap(),
+            "ci:run//42",
+        ],
+        0,
+    );
+    call(&["finish", "PASS", "ci:run//42"], 2);
+    call(&["finish", "PASS", "ci:run/42"], 0);
+    call(&["check"], 0);
+}

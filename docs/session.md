@@ -20,11 +20,21 @@ agent-session "$task" show
 ```
 
 Record the token printed after `attempt A`. After actually testing the package,
-use `agent-session "$task" verify A "$token" build.log`. After acceptance run
-`agent-session "$task" finish PASS review.log` and `agent-session "$task" check`.
+use `agent-session "$task" verify A "$token" build.log`. Keep reports relative to
+the task root. Once the tester has recorded a separate verdict for the whole
+candidate, mark completion only after both commands succeed.
+
+```sh
+agent-session "$task" finish PASS review.log &&
+  agent-session "$task" check
+```
+
+Use `agent-session "$task" --help` or `agent-session "$task" add --help` without
+changing the task. For two existing prerequisites, use
+`agent-session "$task" add Ship Release Approved 1 QA REV`.
 An incomplete check returns 3. See [plan commands](plan.md) for dependencies
 and reassignment. Batch takes one command per line with shell quoting, literal
-hashes and no expansion. A failed validation rejects the whole batch.
+hashes and no expansion. A failed validation rejects the whole batch. Line numbers include blank lines.
 
 The launcher compares both pinned helpers in native/ against the release
 and serializes commands with [agent-lock](lock.md) in plan-lock/. Keep all
