@@ -15,6 +15,7 @@ fn run(dir: &Path, args: &[&str], code: i32) -> Value {
     let brief: Value = serde_json::from_slice(&short.stdout).unwrap();
     assert_eq!(brief["status"], result["status"]);
     assert_eq!(brief["diagnostics"], result["data"]["diagnostics"]);
+    assert_eq!(brief["coverage"], result["data"]["coverage"]);
     assert_eq!(
         brief
             .get("warnings")
@@ -330,4 +331,181 @@ fn diagnostics_group_across_reports_before_the_display_limit() {
     assert_eq!(run(p, &args, 2)["data"]["failed"], 4);
     args.push("--diagnostics");
     assert_eq!(run(p, &args, 2)["data"], serde_json::json!({}));
+}
+
+fn report_run(p: &Path, id: &str, cases: Value, xml: &str) {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let mut run = json!({"run_id":id,"revision":"a".repeat(40),"task":"test","cases":cases});
+    fs::write(p.join("cases.json"), run.to_string()).unwrap();
+    fs::write(p.join("report.xml"), xml).unwrap();
+    run.as_object_mut().unwrap().remove("cases");
+    run["reports"] = json!([{"path":"report.xml","sha256":format!("{:x}",Sha256::digest(xml))}]);
+    fs::write(p.join("run.json"), run.to_string()).unwrap();
+}
+
+const STRICT: &[&str] = &[
+    "--input",
+    ".",
+    "--run-manifest",
+    "run.json",
+    "--expected-cases",
+    "cases.json",
+    "--limit",
+    "0",
+];
+
+#[test]
+fn expected_cases_check_every_gap_even_after_failure() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let cases: Vec<_> = (0..5000)
+        .map(|i| json!(["S", "C", format!("case[{i}]")]))
+        .collect();
+    let mut xml = String::from("<testsuite name='S'>");
+    for i in 0..5000 {
+        let result = if i == 1234 {
+            "<error type='ConnectException'/>"
+        } else {
+            ""
+        };
+        xml.push_str(&format!(
+            "<testcase classname='C' name='case[{i}]'>{result}</testcase>"
+        ));
+    }
+    xml.push_str("</testsuite>");
+    report_run(p, "first", json!(cases), &xml);
+    let first = run(p, STRICT, 1);
+    let gaps = &first["data"]["coverage"]["failed"];
+    assert_eq!(gaps, &json!([1234]));
+    assert_eq!(first["data"]["omitted"], 1);
+    assert_eq!(first["data"]["passed"], 4999);
+    let retry = tempfile::tempdir().unwrap();
+    let subset = json!([cases[gaps[0].as_u64().unwrap() as usize]]);
+    report_run(
+        retry.path(),
+        "retry",
+        subset.clone(),
+        "<testsuite name='S'><testcase classname='C' name='case[1234]'/></testsuite>",
+    );
+    let second = run(retry.path(), STRICT, 0);
+    assert_eq!(second["data"]["passed"], 1);
+    assert_eq!(second["data"]["coverage"]["failed"], json!([]));
+    report_run(
+        retry.path(),
+        "retry",
+        subset,
+        "<testsuite name='S'><testcase classname='C' name='case[1235]'/></testsuite>",
+    );
+    assert!(run(retry.path(), STRICT, 3)["data"]["coverage"].is_null());
+}
+
+#[test]
+fn expected_cases_do_not_credit_skips_missing_or_retried_tests() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let cases = json!([["", "", "a"], ["", "", "b"], ["", "", "PRIVATE"]]);
+    let xml = "<testsuite><testcase name='a'/><testcase name='b' status='disabled'/></testsuite>";
+    report_run(p, "first", cases.clone(), xml);
+    run(p, &STRICT[..4], 0);
+    let data = &run(p, STRICT, 3)["data"];
+    assert_eq!(data["coverage"]["skipped"], json!([1]));
+    assert_eq!(data["coverage"]["missing"], json!([2]));
+    report_run(
+        p,
+        "second",
+        cases,
+        &xml.replace("name='a'/>", "name='a'><flakyError/></testcase>"),
+    );
+    let data = &run(p, STRICT, 1)["data"];
+    assert_eq!(data["coverage"]["failed"], json!([0]));
+    assert_eq!(data["coverage"]["skipped"], json!([1]));
+    assert_eq!(data["coverage"]["missing"], json!([2]));
+}
+
+#[test]
+fn expected_cases_reject_stale_or_ambiguous_evidence() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let cases = json!([["", "", "a"]]);
+    let xml = "<testsuite><testcase name='a'/></testsuite>";
+    report_run(p, "first", cases.clone(), xml);
+    let read =
+        |file: &str| serde_json::from_slice::<Value>(&fs::read(p.join(file)).unwrap()).unwrap();
+    let manifest = read("run.json");
+    for key in ["run_id", "revision", "task"] {
+        let mut stale = manifest.clone();
+        stale[key] = json!("other");
+        fs::write(p.join("run.json"), stale.to_string()).unwrap();
+        assert!(run(p, STRICT, 3)["data"]["coverage"].is_null());
+    }
+    fs::write(p.join("run.json"), manifest.to_string()).unwrap();
+    fs::write(p.join("report.xml"), format!("{xml}\n")).unwrap();
+    assert!(run(p, STRICT, 3)["data"]["coverage"].is_null());
+    fs::write(p.join("report.xml"), xml).unwrap();
+    fs::write(p.join("stale.xml"), xml).unwrap();
+    assert!(run(p, STRICT, 3)["data"]["coverage"].is_null());
+    let mut both = manifest.clone();
+    both["reports"]
+        .as_array_mut()
+        .unwrap()
+        .push(manifest["reports"][0].clone());
+    both["reports"][1]["path"] = json!("stale.xml");
+    fs::write(p.join("run.json"), both.to_string()).unwrap();
+    assert!(run(p, STRICT, 3)["data"]["coverage"].is_null());
+    fs::remove_file(p.join("stale.xml")).unwrap();
+    for invalid in [
+        json!([]),
+        json!([["", "", "a"], ["", "", "a"]]),
+        json!([["", "", " "]]),
+    ] {
+        report_run(p, "first", invalid, xml);
+        run(p, STRICT, 2);
+    }
+    report_run(p, "first", cases, xml);
+    run(p, &["--input", ".", "--expected-cases", "cases.json"], 2);
+    let mut duplicate = STRICT.to_vec();
+    duplicate.extend(["--expected-cases", "cases.json"]);
+    run(p, &duplicate, 2);
+}
+
+#[test]
+fn expected_cases_match_exact_labels_and_order_independent_of_report_order() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let prefix = "x".repeat(150);
+    let xml = format!(
+        "<testsuite name='S'><testcase classname='A' name='{prefix}1'/><testcase classname='B' name='{prefix}1'/></testsuite>"
+    );
+    report_run(
+        p,
+        "run",
+        json!([
+            ["S", "B", format!("{prefix}1")],
+            ["S", "A", format!("{prefix}2")]
+        ]),
+        &xml,
+    );
+    run(p, STRICT, 3);
+    report_run(
+        p,
+        "run",
+        json!([
+            ["S", "B", format!("{prefix}1")],
+            ["S", "A", format!("{prefix}1")]
+        ]),
+        &xml,
+    );
+    assert_eq!(
+        run(p, STRICT, 0)["data"]["coverage"],
+        json!({
+            "sha256":format!("{:x}",Sha256::digest(fs::read(p.join("cases.json")).unwrap())),
+            "expected":2, "failed":[], "skipped":[], "missing":[]
+        })
+    );
 }

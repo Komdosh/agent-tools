@@ -14,10 +14,22 @@ Pass XCTest JSON or a macOS .xcresult bundle explicitly (requires Xcode for bund
 Repeat --input to combine tasks. Maximum 64 option/value pairs, 512 reports.
 Pass task directories for large runs. Counts alone cannot prove freshness.
 --diagnostics  Group all failed attempts by category with a sample location.
+--expected-cases FILE  Check exact planned JUnit cases with --run-manifest.
 Use sorted source numbers and byte offsets to locate failures. See docs/reports.md.";
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    run_id: String,
+    revision: String,
+    task: String,
+    cases: Vec<[String; 3]>,
+}
+
 #[derive(Default)]
-struct Reports {
+struct Reports<'a> {
+    expected: HashMap<[&'a str; 3], usize>,
+    outcomes: Vec<Option<usize>>,
     counts: [usize; 4],
     failures: Vec<Value>,
     diagnostics: Option<Vec<Diagnostic>>,
@@ -64,7 +76,7 @@ struct TestNode {
     #[serde(default)]
     children: Vec<TestNode>,
 }
-impl Reports {
+impl Reports<'_> {
     fn xctest(&mut self, bytes: &[u8]) -> Option<()> {
         let export: Export = serde_json::from_slice(bytes).ok()?;
         self.visit(&export.nodes, "", &mut 0)
@@ -263,6 +275,7 @@ impl Reports {
                     let mut outcome = 0;
                     let mut kind = "pass";
                     let mut exception = "";
+                    let mut retried = false;
                     for child in n.children().filter(Node::is_element) {
                         let tag = child.tag_name().name();
                         let result = match tag {
@@ -270,6 +283,7 @@ impl Reports {
                             "error" => 2,
                             "skipped" => 3,
                             "flakyFailure" | "flakyError" | "rerunFailure" | "rerunError" => {
+                                retried = true;
                                 self.record(
                                     if tag.ends_with("Error") { 2 } else { 1 },
                                     group,
@@ -317,6 +331,21 @@ impl Reports {
                         counts[4] += 1;
                     }
                     counts[outcome] += 1;
+                    if !self.expected.is_empty() {
+                        let identity = [group, class, name];
+                        // Bound repeated work on a long shared suite label.
+                        if identity.iter().any(|s| s.len() > 4096) {
+                            return Err("case label over 4096 bytes");
+                        }
+                        if let Some(&i) = self.expected.get(&identity) {
+                            let result = if retried { 1 } else { outcome };
+                            if self.outcomes[i].replace(result).is_some() {
+                                self.warn("duplicate case identity");
+                            }
+                        } else {
+                            self.warn("unexpected case identity");
+                        }
+                    }
                     self.record(
                         outcome,
                         group,
@@ -469,14 +498,30 @@ fn main() {
     let mut budget = 10000;
     let mut inputs = 0;
     let mut manifest = None;
+    let mut inventory = None;
     let mut actual = BTreeMap::new();
     for (flag, value) in args(
         TOOL,
         HELP,
-        &["--input", "--limit", "--run-manifest", "--diagnostics"],
+        &[
+            "--input",
+            "--limit",
+            "--run-manifest",
+            "--diagnostics",
+            "--expected-cases",
+        ],
     ) {
         match flag.as_str() {
             "--diagnostics" => reports.diagnostics = Some(Vec::new()),
+            "--expected-cases" => {
+                let bytes = read_file(Path::new(&value)).unwrap_or_else(|| invalid(TOOL));
+                let plan: Expected =
+                    serde_json::from_slice(&bytes).unwrap_or_else(|_| invalid(TOOL));
+                if inventory.is_some() || plan.cases.is_empty() || plan.cases.len() > 100_000 {
+                    invalid(TOOL);
+                }
+                inventory = Some((plan, format!("{:x}", Sha256::digest(&bytes))));
+            }
             "--run-manifest" => {
                 if manifest.replace(value).is_some() {
                     invalid(TOOL)
@@ -515,6 +560,23 @@ fn main() {
     if inputs == 0 {
         invalid(TOOL)
     }
+    if let Some((plan, _)) = &inventory {
+        if manifest.is_none() {
+            invalid(TOOL);
+        }
+        for (i, case) in plan.cases.iter().enumerate() {
+            if case[2].trim().is_empty()
+                || case.iter().any(|s| s.len() > 4096)
+                || reports
+                    .expected
+                    .insert(case.each_ref().map(String::as_str), i)
+                    .is_some()
+            {
+                invalid(TOOL);
+            }
+        }
+        reports.outcomes.resize(plan.cases.len(), None);
+    }
     let mut sources = vec![];
     let mut remaining = 128usize << 20;
     for path in files {
@@ -539,6 +601,9 @@ fn main() {
             actual.insert(path, hash);
             let before = reports.counts;
             let parsed = if apple {
+                if inventory.is_some() {
+                    reports.reject("expected cases require JUnit XML");
+                }
                 reports.xctest(&bytes).ok_or("invalid XCTest report")
             } else {
                 reports.junit(&bytes)
@@ -568,6 +633,40 @@ fn main() {
     }
     let [passed, failures, errors, skipped] = reports.counts;
     let failed = failures + errors;
+    let mut data = json!({
+        "total":passed+failed+skipped, "passed":passed, "failed":failed, "skipped":skipped,
+        "omitted":failed-reports.failures.len(), "provenance":provenance
+    });
+    if let Some((plan, hash)) = &inventory
+        && reports.warnings.is_empty()
+    {
+        if provenance["run_id"] != plan.run_id
+            || provenance["revision"] != plan.revision
+            || provenance["task"] != plan.task
+        {
+            reports
+                .warnings
+                .insert("expected cases: run mismatch".into());
+        } else {
+            let mut missing = vec![];
+            let mut failed_cases = vec![];
+            let mut skipped_cases = vec![];
+            for (i, outcome) in reports.outcomes.iter().enumerate() {
+                match outcome {
+                    None => missing.push(i),
+                    Some(0) => (),
+                    Some(3) => skipped_cases.push(i),
+                    _ => failed_cases.push(i),
+                }
+            }
+            if !missing.is_empty() || !skipped_cases.is_empty() {
+                reports
+                    .warnings
+                    .insert("expected cases: missing or skipped".into());
+            }
+            data["coverage"] = json!({"sha256":hash,"expected":plan.cases.len(),"missing":missing,"failed":failed_cases,"skipped":skipped_cases});
+        }
+    }
     if passed + failed == 0 {
         reports.warnings.insert("no executed tests".into());
     }
@@ -580,10 +679,6 @@ fn main() {
     } else {
         0
     };
-    let mut data = json!({
-        "total":passed+failed+skipped, "passed":passed, "failed":failed, "skipped":skipped,
-        "omitted":failed-reports.failures.len(), "provenance":provenance
-    });
     if let Some(groups) = reports.diagnostics {
         data["diagnostics"] = json!(groups);
     }

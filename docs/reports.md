@@ -4,7 +4,7 @@ Run `agent-test-results --input module/test-results --input other/test-results -
 Directories select XML recursively. Give explicit task directories to exclude unrelated builds.
 The reader never runs tests or clears previous output.
 
-The CLI accepts 64 option/value pairs. Each `--input`, `--run-manifest` and
+The CLI accepts 64 option/value pairs. Each `--input`, `--run-manifest`, `--expected-cases` and
 `--limit` consumes one pair. With a manifest, the 64th input exceeds the limit.
 Input numbers count `--input` arguments from one in command order. Source numbers
 refer to the deduplicated files sorted by path. Diagnostics omit file names.
@@ -105,6 +105,67 @@ set and each digest. Missing or unmatched bindings yield null provenance. A stan
 report also has null provenance. A match proves byte identity given a trusted manifest.
 Check the recorded run, task and revision against independent requirements to catch
 replays. These identifiers appear in the output, so keep secrets out of them.
+
+## Check exact JUnit coverage
+
+For a split run or targeted retry, use one inventory per task and execution.
+Before starting, freeze the selected cases from trusted runner discovery or
+an independent test plan. For example, for two planned cases, set a unique
+`RUN_ID` and the full checkout `REVISION`, then write the inventory.
+
+```sh
+jq -n --arg id "$RUN_ID" --arg revision "$REVISION" \
+  '{run_id:$id,revision:$revision,task:"test",
+    cases:[["Shop","Cart","add[1]"],["Shop","Cart","add[2]"]]}' >cases.json
+```
+
+Each triple contains the immediate suite name, classname and case name,
+including parameters. Use empty strings for absent suite and class names.
+Use 1–100,000 distinct triples, at most 4096 bytes per label and 16 MiB per file.
+If the triples cannot uniquely identify the planned tests, separate tasks
+or verify with the runner's native identities.
+
+Use fresh, isolated report output. Keep the runner log and exit. Collect
+[the run manifest](#binding-reports-to-a-run) in the trusted workflow.
+Never infer the plan or freshness from leftovers. A stale report deliberately
+included in a new manifest can look current.
+
+```sh
+rc=0
+agent-test-results --input report.xml --run-manifest run.json \
+  --expected-cases cases.json --diagnostics >result.json || rc=$?
+printf '%s\n' "$rc" >reader.exit
+```
+
+`data.coverage` binds the inventory's SHA-256 and expected count. Its
+`failed`, `skipped` and `missing` arrays are zero-based inventory indexes,
+independent of `--limit`. Any failed attempt puts that case in `failed`.
+Missing or skipped cases prevent exit 0. A failure still takes priority
+(exit 1). A run, task, revision, file or digest mismatch, malformed input,
+unexpected identity or duplicate across reports prevents coverage output.
+Without coverage, resolve the ambiguity before giving credit.
+
+Suppose one independent case failed because a prerequisite was unavailable.
+Confirm the cause and isolation first. On the same inputs, use a fresh run ID
+and derive exactly the outstanding cases **before** the retry.
+
+```sh
+jq -e --arg id "$RETRY_ID" --arg hash "$(shasum -a 256 cases.json | cut -d ' ' -f1)" \
+  --slurpfile first result.json '
+  $first[0].data.coverage as $c
+  | select(.run_id != $id and $id != "" and $c.sha256 == $hash)
+  | .run_id = $id
+  | .cases = [($c.failed + $c.skipped + $c.missing)[] as $i | .cases[$i]]
+  | select(.cases | length > 0)' cases.json >retry-cases.json
+```
+
+Require this command to succeed, then run that selection. Repeat the reader
+with the retry inventory, new manifest and fresh outputs, keeping both originals.
+Require runner and reader exit 0 on the retry. This covers the original set
+only when the first run's remaining passes are trustworthy and independent.
+Keep both verdicts and the reason for reuse. Never turn this into a single
+passing run or a different revision's [handoff](workflow.md#agent-check).
+Review changed inputs, shared failures and mandatory gates separately.
 
 ## XCTest
 
