@@ -14,6 +14,7 @@ fn run(dir: &Path, args: &[&str], code: i32) -> Value {
     assert!(short.stderr.is_empty());
     let brief: Value = serde_json::from_slice(&short.stdout).unwrap();
     assert_eq!(brief["status"], result["status"]);
+    assert_eq!(brief["diagnostics"], result["data"]["diagnostics"]);
     assert_eq!(
         brief
             .get("warnings")
@@ -290,4 +291,43 @@ fn large_gradle_run_names_first_rejected_input_and_accepts_directories() {
             .to_string()
             .contains("source 1: malformed XML")
     );
+}
+
+#[test]
+fn diagnostics_group_across_reports_before_the_display_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let first = r#"<testsuite><testcase name="first"><flakyError type="java.util.concurrent.TimeoutException" message="PRIVATE">PRIVATE</flakyError></testcase></testsuite>"#;
+    let second = r#"<testsuite><testcase name="second"><failure type="TestTimedOutException"/></testcase><testcase name="third"><error type="PRIVATE"/></testcase></testsuite>"#;
+    fs::write(p.join("a.xml"), first).unwrap();
+    fs::write(p.join("b.xml"), second).unwrap();
+    fs::write(
+        p.join("c.json"),
+        r#"{"testNodes":[{"name":"busy","nodeType":"Test Case","result":"Failed"}]}"#,
+    )
+    .unwrap();
+    let mut args = vec!["--input", ".", "--limit", "0", "--input", "c.json"];
+    let plain = run(p, &args, 1);
+    assert!(plain["data"].get("diagnostics").is_none());
+    args.push("--diagnostics");
+    let mut result = run(p, &args, 1);
+    assert_eq!(result["data"]["omitted"], 4);
+    let groups = result["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("diagnostics")
+        .unwrap();
+    assert_eq!(
+        groups,
+        serde_json::json!([
+            {"category":"timeout","count":2,"source":1,"locator":first.find("<flakyError").unwrap()},
+            {"category":"error","count":1,"source":2,"locator":second.rfind("<testcase").unwrap()},
+            {"category":"XCTest","count":1,"source":3,"locator":0},
+        ])
+    );
+    assert_eq!(plain, result);
+    fs::write(p.join("bad.xml"), "<").unwrap();
+    assert_eq!(run(p, &args, 2)["data"]["failed"], 4);
+    args.push("--diagnostics");
+    assert_eq!(run(p, &args, 2)["data"], serde_json::json!({}));
 }

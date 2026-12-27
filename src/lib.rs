@@ -19,12 +19,26 @@ pub fn args(tool: &str, help: &str, allowed: &[&str]) -> Vec<(String, String)> {
         .skip(1)
         .map(|s| s.into_string().unwrap_or_default())
         .collect();
-    if let Some(i) = a.iter().position(|s| s == "--brief") {
+    let mut diagnostics = false;
+    if a.iter().any(|s| s == "--brief") {
         set_brief();
-        if i % 2 != 0 {
+    }
+    let mut seen_brief = false;
+    while let Some(i) = a.iter().position(|s| {
+        s == "--brief" || (s == "--diagnostics" && allowed.contains(&"--diagnostics"))
+    }) {
+        let seen = if a.remove(i) == "--brief" {
+            &mut seen_brief
+        } else {
+            &mut diagnostics
+        };
+        if i % 2 != 0 || *seen {
             invalid(tool)
         }
-        a.remove(i);
+        *seen = true;
+    }
+    if diagnostics && a.len() < 2 {
+        invalid(tool)
     }
     if a == ["--help"] {
         println!(
@@ -65,7 +79,11 @@ pub fn args(tool: &str, help: &str, allowed: &[&str]) -> Vec<(String, String)> {
     {
         invalid(tool)
     }
-    a.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect()
+    let mut pairs: Vec<_> = a.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+    if diagnostics {
+        pairs.push(("--diagnostics".into(), String::new()));
+    }
+    pairs
 }
 pub fn invalid(tool: &str) -> ! {
     emit(

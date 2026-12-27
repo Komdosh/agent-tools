@@ -13,16 +13,41 @@ Example: agent-test-results --input reports --run-manifest run.json --limit 5
 Pass XCTest JSON or a macOS .xcresult bundle explicitly (requires Xcode for bundles).
 Repeat --input to combine tasks. Maximum 64 option/value pairs, 512 reports.
 Pass task directories for large runs. Counts alone cannot prove freshness.
+--diagnostics  Group all failed attempts by category with a sample location.
 Use sorted source numbers and byte offsets to locate failures. See docs/reports.md.";
 
 #[derive(Default)]
 struct Reports {
     counts: [usize; 4],
     failures: Vec<Value>,
+    diagnostics: Option<Vec<Diagnostic>>,
     warnings: BTreeSet<String>,
     invalid: bool,
     limit: usize,
     source: usize,
+}
+
+#[derive(serde::Serialize)]
+struct Diagnostic {
+    category: String,
+    count: usize,
+    source: usize,
+    locator: usize,
+}
+
+fn category<'a>(kind: &'a str, exception: &str) -> &'a str {
+    match exception.rsplit('.').next().unwrap_or("") {
+        "AssertionError" | "AssertionFailedError" | "ComparisonFailure" => "assertion",
+        "TimeoutException" | "TestTimedOutException" | "TimeoutCancellationException" => "timeout",
+        "ConnectException" | "UnknownHostException" | "SocketException" => "connection",
+        "ClassNotFoundException"
+        | "NoClassDefFoundError"
+        | "ImportError"
+        | "ModuleNotFoundError" => "dependency",
+        "NullPointerException" => "null_reference",
+        "OutOfMemoryError" => "out_of_memory",
+        _ => kind,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -63,7 +88,7 @@ impl Reports {
                     "Skipped" => 3,
                     _ => return None,
                 };
-                self.record(outcome, group, "", &node.name, *position, "XCTest");
+                self.record(outcome, group, "", &node.name, *position, ("XCTest", ""));
                 *position += 1;
             } else if matches!(node.kind.as_str(), "Repetition" | "Test Case Run") {
                 self.warn("XCTest repetitions require separate exports");
@@ -91,10 +116,26 @@ impl Reports {
         class: &str,
         name: &str,
         locator: usize,
-        kind: &str,
+        (kind, exception): (&str, &str),
     ) {
         self.counts[outcome] += 1;
-        if matches!(outcome, 1 | 2) && self.failures.len() < self.limit {
+        if !matches!(outcome, 1 | 2) {
+            return;
+        }
+        if let Some(groups) = &mut self.diagnostics {
+            let category = category(kind, exception);
+            if let Some(group) = groups.iter_mut().find(|g| g.category == category) {
+                group.count += 1;
+            } else {
+                groups.push(Diagnostic {
+                    category: category.into(),
+                    count: 1,
+                    source: self.source,
+                    locator,
+                });
+            }
+        }
+        if self.failures.len() < self.limit {
             let label = |s: &str| s.chars().take(128).collect::<String>();
             self.failures.push(json!({"source":self.source,"suite":label(suite),"class":label(class),"name":label(name),"locator":locator,"kind":kind}));
         }
@@ -221,6 +262,7 @@ impl Reports {
                     }
                     let mut outcome = 0;
                     let mut kind = "pass";
+                    let mut exception = "";
                     for child in n.children().filter(Node::is_element) {
                         let tag = child.tag_name().name();
                         let result = match tag {
@@ -234,7 +276,7 @@ impl Reports {
                                     class,
                                     name,
                                     child.range().start,
-                                    tag,
+                                    (tag, child.attribute("type").unwrap_or("")),
                                 );
                                 continue;
                             }
@@ -252,6 +294,7 @@ impl Reports {
                         }
                         outcome = result;
                         kind = tag;
+                        exception = child.attribute("type").unwrap_or("");
                     }
                     // A required name is already present, so a lone attribute cannot declare a result.
                     if n.attributes().len() > 1
@@ -274,7 +317,14 @@ impl Reports {
                         counts[4] += 1;
                     }
                     counts[outcome] += 1;
-                    self.record(outcome, group, class, name, n.range().start, kind);
+                    self.record(
+                        outcome,
+                        group,
+                        class,
+                        name,
+                        n.range().start,
+                        (kind, exception),
+                    );
                 }
                 false
                     if matches!(
@@ -420,8 +470,13 @@ fn main() {
     let mut inputs = 0;
     let mut manifest = None;
     let mut actual = BTreeMap::new();
-    for (flag, value) in args(TOOL, HELP, &["--input", "--limit", "--run-manifest"]) {
+    for (flag, value) in args(
+        TOOL,
+        HELP,
+        &["--input", "--limit", "--run-manifest", "--diagnostics"],
+    ) {
         match flag.as_str() {
+            "--diagnostics" => reports.diagnostics = Some(Vec::new()),
             "--run-manifest" => {
                 if manifest.replace(value).is_some() {
                     invalid(TOOL)
@@ -529,6 +584,9 @@ fn main() {
         "total":passed+failed+skipped, "passed":passed, "failed":failed, "skipped":skipped,
         "omitted":failed-reports.failures.len(), "provenance":provenance
     });
+    if let Some(groups) = reports.diagnostics {
+        data["diagnostics"] = json!(groups);
+    }
     if brief() {
         data["reports"] = json!(sources.len());
         for case in &mut reports.failures {

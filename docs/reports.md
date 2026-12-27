@@ -55,6 +55,36 @@ Symlinks and parent traversals are rejected. Limits include 16 MiB per file, 128
 per run, 512 files, 10,000 filesystem entries, 32 directory levels, 500,000 XML nodes
 per file and 64 nested suites.
 
+## Group failures before rebuilding
+
+```sh
+agent-test-results --input app/reports --input lib/reports --diagnostics --brief
+```
+
+With `--diagnostics`, the reader groups every observed failed attempt across the
+selected reports, including retries and failures beyond `--limit`. The switch
+uses no option/value pair. For example, two timeouts and an assertion produce
+exit 1 and this array in `diagnostics` (full output uses `data.diagnostics`).
+
+```json
+[
+  {"category":"timeout","count":2,"source":1,"locator":11},
+  {"category":"assertion","count":1,"source":2,"locator":94}
+]
+```
+
+Groups appear in encounter order. Each points to its first example using the
+usual failure coordinates. Check that example in the original report, then
+review the other failures before deciding which fixes to test together.
+A category alone cannot establish a shared cause or justify skipping checks.
+
+The reader recognizes common JUnit exception names in the `type` attribute
+and returns fixed categories (`assertion`, `timeout`, `connection`, `dependency`,
+`null_reference`, `out_of_memory`). Other failures use the outcome kind, such
+as `error`, `flakyFailure` or `XCTest`. The reader never copies the exception
+type or message into a group. With no failures the array is empty. The failure
+list, warnings, provenance and exit rules stay the same.
+
 ## Binding reports to a run
 
 In the trusted test workflow, capture the revision and unique run ID at startup.
