@@ -1,6 +1,85 @@
 use super::*;
 use std::fmt::Write as _;
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Assignment {
+    tester: String,
+    candidate: String,
+    stage: String,
+    attempt: String,
+    pub(super) sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verdict {
+    verdict: String,
+    scope: String,
+    tester: String,
+    attempt: String,
+    candidate: String,
+    stage: String,
+    evidence: String,
+}
+
+impl Assignment {
+    pub(super) fn new(tester: &str, candidate: &str, stage: &str) -> Result<Self> {
+        if matches!(
+            tester.trim().to_ascii_lowercase().as_str(),
+            "root"
+                | "main"
+                | "author"
+                | "implementer"
+                | "self"
+                | "komdosh-implementer"
+                | "komdosh-backend-implementer"
+                | "-"
+        ) || candidate.trim() == "-"
+            || stage.trim() == "-"
+        {
+            return Err("Supply an independent tester, candidate and stage");
+        }
+        Ok(Self {
+            tester: tester.into(),
+            candidate: candidate.into(),
+            stage: stage.into(),
+            attempt: token()?,
+            sha256: None,
+        })
+    }
+
+    pub(super) fn digest(&self, base: &Path, report: &str) -> Result<String> {
+        let path = base.join(report);
+        let invalid = "Expected a separate local verdict file up to 1 MiB";
+        if has_scheme(report)
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= 1_048_576)
+        {
+            return Err(invalid);
+        }
+        let bytes = read_file(&path).ok_or(invalid)?;
+        // Serde also accepts positional arrays for structs. Require a JSON object.
+        if bytes.len() > 1_048_576 || !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err("Expected a JSON verdict object up to 1 MiB");
+        }
+        let verdict: Verdict =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid final verdict fields")?;
+        if verdict.verdict != "PASS"
+            || verdict.scope != "whole-task"
+            || verdict.tester != self.tester
+            || verdict.attempt != self.attempt
+            || verdict.candidate != self.candidate
+            || verdict.stage != self.stage
+            || matches!(verdict.evidence.trim(), "" | "-")
+        {
+            return Err("Expected a whole-task PASS matching start-final with observations");
+        }
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
 pub(super) fn batch(bytes: &[u8]) -> Result<Vec<Command>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Expected UTF-8")?;
     text.lines()
@@ -93,6 +172,17 @@ pub(super) fn render(plan: &Plan, progress: &str) -> String {
         )
         .unwrap();
     }
+    if let Some(a) = &plan.final_assignment {
+        writeln!(
+            body,
+            "\nFinal tester {} · candidate {} · stage {} · attempt {}",
+            escape(&a.tester),
+            escape(&a.candidate),
+            escape(&a.stage),
+            a.attempt
+        )
+        .unwrap();
+    }
     if let Some(proof) = &plan.acceptance {
         writeln!(body, "\nPASS {}", escape(proof)).unwrap();
     }
@@ -142,6 +232,11 @@ pub(super) fn summary(
         {
             writeln!(out, "attempt {} {token}", cmd[1]).unwrap();
         }
+    }
+    if commands.iter().any(|(_, cmd)| cmd[0] == "start-final")
+        && let Some(a) = &plan.final_assignment
+    {
+        writeln!(out, "attempt FINAL {}", a.attempt).unwrap();
     }
     out
 }

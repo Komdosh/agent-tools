@@ -17,7 +17,8 @@ Pass dependencies separately, e.g. add Ship Release Approved 1 QA REV
 priority ID P0..P9 | after ID [DEPENDENCY ...]
 start ID OWNER | verify ID TOKEN EVIDENCE
 block ID REASON | reopen ID REASON | retire ID REASON
-finish PASS EVIDENCE | show | check | batch
+start-final TESTER CANDIDATE STAGE | finish PASS FILE | show | check | batch
+New sessions require an assigned tester's whole-task JSON verdict (up to 1 MiB).
 The Markdown view is DIR/tasks/execution.md. Keep the original release for resume.";
 
 // Keep the task's pinned executables. Never mix helpers from two releases.

@@ -30,15 +30,15 @@ Record completion only if both `finish` and `check` exit 0. A rejected finish le
 plan unchanged. If a stored verdict aliases an item report, `check` returns 3
 and identifies the conflicting item.
 
-Evidence strings are references. Relative paths start at the plan directory
-(or the task root for a Markdown session at `tasks/execution.plan`).
+In ordinary (non-Markdown) plans, evidence strings are references.
+Relative paths start at the plan directory.
 Comparison trims whitespace, normalizes path components and checks file identity
 for existing aliases, including symlinks and hard links. A scheme starts with an
 ASCII letter, followed by any ASCII letters, digits, `+`, `-` or `.` and a colon.
 Thus `ci:run/42` is compared as text and `2026-12-27T18:30Z.xml` as a path.
 Prefix a local filename that resembles a scheme with `./`, e.g. `./report:42.xml`.
-The command does not read report contents
-or authenticate workers. A copy does not establish independent acceptance.
+This mode does not read report
+contents or authenticate workers. A copy does not establish independent acceptance.
 
 | Command after the path | Effect |
 |---|---|
@@ -51,7 +51,8 @@ or authenticate workers. A copy does not establish independent acceptance.
 | `retire ID REASON` | Permanently exclude the item from progress. Redirect live dependents first. |
 | `batch` | Apply an array of write commands from stdin in order. All arguments are JSON strings. A rejected command cancels the entire batch. |
 | `show` | Include the full checklist even in brief mode. |
-| `finish PASS EVIDENCE` | Require at least one live item, all live items verified and a separate acceptance reference. Priority changes preserve acceptance. Changes to scope, dependencies or item state clear it. |
+| `start-final TESTER CANDIDATE STAGE` | In new Markdown plans, assign a whole-task review after verifying all live items. Each assignment replaces the previous attempt. |
+| `finish PASS EVIDENCE` | Require at least one live item, all live items verified and separate acceptance evidence. New Markdown plans require a matching [JSON verdict file](session.md#final-acceptance). Priority changes preserve acceptance. Changes to scope, dependencies or item state clear both assignment and acceptance. |
 | `check` | Exit 3 until finished. Read `next` for the next action (`data.next` in full output). |
 
 Append `--brief` to omit the result envelope and, except for `show`, item details.
@@ -79,3 +80,6 @@ Use [agent-session](session.md) to pin the tools for a fresh task. For standalon
 use, run `agent-plan --markdown work.plan COMMAND` in a dedicated directory.
 This selects a separate state format, a generated work.md, P1 on add and
 shell-quoted lines for batch. Keep using the selected mode for the whole plan.
+Markdown plans created in 0.5.0 use v2 and require [final acceptance](session.md#final-acceptance).
+Use the plan directory for relative paths, except for `tasks/execution.plan`, which
+uses the task root. Existing v1 plans retain their original reference-based behavior.
