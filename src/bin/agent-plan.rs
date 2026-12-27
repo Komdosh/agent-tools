@@ -22,6 +22,8 @@ priority ID P0..P9 | after ID [DEPENDENCY ...]
 start ID OWNER | verify ID TOKEN EVIDENCE
 block ID REASON | reopen ID REASON | retire ID REASON
 finish PASS EVIDENCE | show | check | batch
+New Markdown plans require start-final TESTER CANDIDATE STAGE before finish PASS FILE.
+FILE must contain the assigned tester's whole-task JSON verdict (up to 1 MiB).
 batch reads a JSON array of argument arrays (strings) from stdin.
 Use a dedicated file in an existing directory. Limit 1 MiB, 1024 items.
 Exit 0 success, 2 invalid input or storage error, 3 unfinished check.";
@@ -58,6 +60,10 @@ struct Item {
 struct Plan {
     items: BTreeMap<String, Item>,
     acceptance: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_final: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_assignment: Option<markdown::Assignment>,
 }
 
 fn token() -> Result<String> {
@@ -167,11 +173,34 @@ impl Plan {
             return Err("Missing arguments".into());
         };
         let id = *id;
+        if let ("start-final", [candidate, stage]) = (*op, rest) {
+            if !self.require_final || !self.complete() {
+                return Err(
+                    "Verify all live items in a new Markdown plan before start-final".into(),
+                );
+            }
+            self.final_assignment = Some(markdown::Assignment::new(id, candidate, stage)?);
+            self.acceptance = None;
+            return Ok(());
+        }
         if let ("finish", "PASS", [evidence]) = (*op, id, rest) {
             if !self.complete() || evidence.trim() == "-" || !self.separate(base, evidence) {
                 return Err("Verify all live items and supply separate acceptance evidence".into());
             }
-            self.acceptance = Some(evidence.to_string());
+            if self.require_final {
+                let assignment = self
+                    .final_assignment
+                    .as_mut()
+                    .ok_or("Run start-final first")?;
+                let path = evidence.trim();
+                if self.acceptance.as_ref().is_some_and(|old| old != path) {
+                    return Err("Run start-final before replacing a verdict".into());
+                }
+                assignment.sha256 = Some(assignment.digest(base, path)?);
+                self.acceptance = Some(path.to_string());
+            } else {
+                self.acceptance = Some(evidence.to_string());
+            }
             return Ok(());
         }
         let item = self.items.get(id);
@@ -260,6 +289,7 @@ impl Plan {
             _ => return Err("Invalid command, duplicate or unknown item".into()),
         };
         self.acceptance = None;
+        self.final_assignment = None;
         if *op == "add" || *op == "after" || *op == "retire" {
             let item = &self.items[id];
             for dep in &item.after {
@@ -310,7 +340,9 @@ impl Plan {
 
 fn encode(plan: &Plan, md: bool) -> Result<Vec<u8>> {
     let data = serde_json::to_string(plan).map_err(|_| "Cannot encode plan")?;
-    let header = if md {
+    let header = if md && plan.require_final {
+        "agent-markdown-v2"
+    } else if md {
         "agent-markdown-v1"
     } else {
         "agent-plan-v1"
@@ -406,7 +438,10 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
     } else if commands.is_empty() {
         return Err("Missing plan".into());
     } else {
-        Plan::default()
+        Plan {
+            require_final: md,
+            ..Plan::default()
+        }
     };
     let previous = (md && !commands.is_empty()).then(|| plan.clone());
     let mut stale = Ids::new();
@@ -415,6 +450,18 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
         .map_err(|_| "Cannot resolve plan directory")?;
     if md && base.ends_with("tasks") && file.ends_with("execution.plan") {
         base.pop();
+    }
+    if let Some(path) = &plan.acceptance
+        && (!plan.separate(&base, path)
+            || (plan.require_final
+                && !plan.final_assignment.as_ref().is_some_and(|assignment| {
+                    assignment
+                        .digest(&base, path)
+                        .is_ok_and(|hash| assignment.sha256.as_ref() == Some(&hash))
+                })))
+    {
+        plan.acceptance = None;
+        plan.final_assignment = None;
     }
     for (line, command) in &commands {
         plan.apply(command, &mut stale, &base, md)
@@ -461,13 +508,6 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
         }
     }
     ready.sort_by_key(|id| plan.items[*id].priority);
-    if plan
-        .acceptance
-        .as_ref()
-        .is_some_and(|e| !plan.separate(&base, e))
-    {
-        plan.acceptance = None;
-    }
     let finished = plan.acceptance.is_some() && plan.complete();
     let percent = if finished {
         100
