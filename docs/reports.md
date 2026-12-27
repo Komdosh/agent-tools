@@ -23,6 +23,10 @@ agent-check "$fresh_output" criteria.json observations.json run.json \
 
 Choose a fresh output directory outside the checkout for [agent-check](workflow.md#agent-check).
 It saves the reader's warnings in `tests.json` and its exit code in `tests.exit`.
+For [exact JUnit coverage](#check-exact-junit-coverage), use
+`agent-check --expected-cases cases.json "$fresh_output" criteria.json observations.json run.json app/reports`.
+The optional `--expected-cases FILE` before the output directory consumes one
+additional reader pair, leaving room for 62 report inputs with a manifest.
 
 ## Counts and failures
 
@@ -36,8 +40,11 @@ values and contradictions invalidate the report. When a suite declares both
 `disabled` and `skipped`, disabled cases need an explicit `disabled` outcome
 and count separately. The public `skipped` total includes both groups.
 
-Repeated paths count once. Distinct files count separately, even across tasks with the
-same suite names. Within a file, repeated suite, class and case name combinations can
+Repeated paths count once. For JUnit, hard links and case variants that resolve
+to the same device and inode also count once. The first path in sorted order
+identifies that report. A manifest listing two such paths as separate shards
+cannot match. Distinct files count separately even if their bytes are identical.
+Within a file, repeated suite, class and case name combinations can
 be retries or duplicates. Both records count and a warning prevents a clean pass.
 Parameter suffixes remain part of the name.
 
@@ -105,6 +112,8 @@ set and each digest. Missing or unmatched bindings yield null provenance. A stan
 report also has null provenance. A match proves byte identity given a trusted manifest.
 Check the recorded run, task and revision against independent requirements to catch
 replays. These identifiers appear in the output, so keep secrets out of them.
+To record hashes of the files under test, see the optional manifest
+[`inputs` list](workflow.md#bind-tested-inputs).
 
 ## Check exact JUnit coverage
 
@@ -144,6 +153,18 @@ Missing or skipped cases prevent exit 0. A failure still takes priority
 (exit 1). A run, task, revision, file or digest mismatch, malformed input,
 unexpected identity or duplicate across reports prevents coverage output.
 Without coverage, resolve the ambiguity before giving credit.
+
+With `--brief`, each of `coverage.failed`, `coverage.skipped` and
+`coverage.missing` gives the total `count`, a `sample` of the first five
+indexes or fewer, and the number `omitted` from that sample. This sample
+size is independent of the failure display limit. For example, to read
+the next five missing indexes from the full result saved above, run
+
+```sh
+jq -e '.data.coverage.missing[5:10]' result.json
+```
+
+Always use the full result for retries.
 
 Suppose one independent case failed because a prerequisite was unavailable.
 Confirm the cause and isolation first. On the same inputs, use a fresh run ID

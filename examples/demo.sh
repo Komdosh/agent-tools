@@ -12,18 +12,24 @@ git -c user.name=Example -c user.email=demo@example.org commit -qm initial --all
 rev=$(git rev-parse HEAD)
 agent-context --path . >../context.json
 cd ..
+echo 'ready=true' >settings.txt
+input=$(shasum -a 256 settings.txt | cut -d ' ' -f1)
+cat >cases.json <<JSON
+{"run_id":"demo","revision":"$rev","task":"test","cases":[["Shop","","ready"]]}
+JSON
 echo '<testsuite name="Shop" tests="1"><testcase name="ready"/></testsuite>' >report.xml
 hash=$(shasum -a 256 report.xml | cut -d ' ' -f1)
 cat >run.json <<JSON
-{"run_id":"demo","revision":"$rev","task":"test","reports":[{"path":"report.xml","sha256":"$hash"}]}
+{"run_id":"demo","revision":"$rev","task":"test","inputs":[{"path":"settings.txt","sha256":"$input"}],
+ "reports":[{"path":"report.xml","sha256":"$hash"}]}
 JSON
-agent-test-results --input report.xml --run-manifest run.json >tests.json
+agent-test-results --input report.xml --run-manifest run.json --expected-cases cases.json >tests.json
 a=sha256:$(printf '%064d' 1)
 b=sha256:$(printf '%064d' 2)
 cat >criteria.json <<JSON
 {"schema_version":1,"revision":"$rev","run_id":"demo","task":"test","target":"staging","digest":"$a",
  "since":"2026-01-01T00:00:00Z","endpoint":"/status","field":"ready","requirements":[
- {"id":"AC-1","text":"Delivery","checks":["tests","ci","merge","artifact","deployment"]},
+ {"id":"AC-1","text":"Delivery","checks":["tests","ci","merge","artifact","deployment"],"required_sources":{"ci":["sim-ci"]}},
  {"id":"AC-2","text":"API","checks":["http"]}]}
 JSON
 common="\"run_id\":\"demo\",\"revision\":\"$rev\",\"target\":\"staging\",\"at\":\"2026-01-02T00:00:00Z\""
@@ -58,11 +64,11 @@ mkdir -p baseline candidate
 echo "Example" >baseline/SKILL.md
 cp baseline/SKILL.md candidate/
 agent-skills status --active candidate --base baseline >/dev/null
-cp report.xml run.json criteria.json checks.json service/
+cp report.xml run.json criteria.json checks.json cases.json settings.txt service/
 cd service
 echo "Example" >AGENTS.md
 agent-workspace --brief >/dev/null
-../tools/agent-lock --store ../locks --owner demo run test -- agent-check ../audit criteria.json checks.json run.json report.xml >/dev/null
+../tools/agent-lock --store ../locks --owner demo run test -- agent-check --expected-cases cases.json ../audit criteria.json checks.json run.json report.xml >/dev/null
 for stage in context tests evidence; do
 	[[ $(cat "../audit/$stage.exit") == 0 ]]
 done

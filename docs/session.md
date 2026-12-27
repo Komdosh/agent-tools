@@ -32,8 +32,11 @@ agent-session "$task" finish PASS review.log &&
 Use `agent-session "$task" --help` or `agent-session "$task" add --help` without
 changing the task. For two existing prerequisites, use
 `agent-session "$task" add Ship Release Approved 1 QA REV`.
-An incomplete check returns 3. See [plan commands](plan.md) for dependencies
-and reassignment. Batch takes one command per line with shell quoting, literal
+An incomplete check returns 3 and prints a `next` line below the progress.
+At 99%, it tells you whether work remains or a separate acceptance report is
+needed. If the stored report matches item evidence, it names the item.
+See [plan commands](plan.md) for evidence paths, dependencies and reassignment.
+Batch takes one command per line with shell quoting, literal
 hashes and no expansion. A failed validation rejects the whole batch. Line numbers include blank lines.
 
 The launcher compares both pinned helpers in native/ against the release

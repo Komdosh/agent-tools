@@ -195,7 +195,12 @@ fn final_evidence_is_relative_to_task_even_when_launched_elsewhere() {
         before,
         (fs::read(&state).unwrap(), fs::read(&view).unwrap())
     );
-    assert!(call(dir, &["check"], "", 3).starts_with("99%"));
+    let pending = call(dir, &["check"], "", 3);
+    assert!(pending.starts_with("99%") && pending.contains("finish PASS"));
     call(dir, &["finish", "PASS", "final.md"], "", 0);
-    call(dir, &["check"], "", 0);
+    fs::hard_link(&report, dir.join("final.md")).unwrap();
+    let alias = call(dir, &["check"], "", 3);
+    assert!(alias.contains("item Q") && alias.contains("finish PASS"));
+    call(dir, &["finish", "PASS", "separate.md"], "", 0);
+    assert_eq!(call(dir, &["check"], "", 0), "100% · 1/1 verified\n");
 }

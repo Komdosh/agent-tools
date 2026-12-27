@@ -15,7 +15,20 @@ fn run(dir: &Path, args: &[&str], code: i32) -> Value {
     let brief: Value = serde_json::from_slice(&short.stdout).unwrap();
     assert_eq!(brief["status"], result["status"]);
     assert_eq!(brief["diagnostics"], result["data"]["diagnostics"]);
-    assert_eq!(brief["coverage"], result["data"]["coverage"]);
+    if let Some(full) = result["data"].get("coverage") {
+        let summary = &brief["coverage"];
+        assert_eq!(summary["sha256"], full["sha256"]);
+        assert_eq!(summary["expected"], full["expected"]);
+        for key in ["failed", "skipped", "missing"] {
+            let indexes = full[key].as_array().unwrap();
+            let sample = &indexes[..indexes.len().min(5)];
+            assert_eq!(summary[key]["count"], indexes.len());
+            assert_eq!(summary[key]["sample"], serde_json::json!(sample));
+            assert_eq!(summary[key]["omitted"], indexes.len() - sample.len());
+        }
+    } else {
+        assert!(brief.get("coverage").is_none());
+    }
     assert_eq!(
         brief
             .get("warnings")
@@ -126,6 +139,39 @@ fn manifest_exact_match_only() {
     run(p, &args, 3);
     fs::write(p.join("run.json"), "{").unwrap();
     run(p, &args, 2);
+}
+#[test]
+fn junit_aliases_count_once_and_cannot_supply_two_shards() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let xml = "<testsuite><testcase name='ok'/></testsuite>";
+    let original = p.join("one.xml");
+    let alias = p.join("other.xml");
+    fs::write(&original, xml).unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    for path in ["one.xml", "./one.xml", "other.xml", "ONE.XML"] {
+        if p.join(path).exists() {
+            let result = run(p, &["--input", "one.xml", "--input", path], 0);
+            assert_eq!(result["data"]["total"], 1);
+            assert_eq!(result["sources"].as_array().unwrap().len(), 1);
+        }
+    }
+    let hash = format!("{:x}", Sha256::digest(xml));
+    let manifest = json!({"run_id":"run","revision":"rev","task":"test","reports":[
+        {"path":"one.xml","sha256":hash},{"path":"other.xml","sha256":hash}
+    ]});
+    fs::write(p.join("run.json"), manifest.to_string()).unwrap();
+    let args = ["--input", ".", "--run-manifest", "run.json"];
+    let result = run(p, &args, 3);
+    assert_eq!(result["data"]["passed"], 1);
+    assert!(result["data"]["provenance"].is_null());
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, xml).unwrap();
+    let result = run(p, &args, 0);
+    assert_eq!(result["data"]["passed"], 2);
+    assert_eq!(result["data"]["provenance"]["matched"], true);
 }
 #[test]
 fn xctest_export() {
@@ -354,6 +400,28 @@ const STRICT: &[&str] = &[
     "--limit",
     "0",
 ];
+
+#[test]
+fn brief_samples_each_gap_while_full_coverage_keeps_every_index() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let cases: Vec<_> = (0..30).map(|i| json!(["", "", i.to_string()])).collect();
+    let mut xml = String::from("<testsuite>");
+    for i in 0..20 {
+        let outcome = if i < 10 { "failed" } else { "skipped" };
+        xml.push_str(&format!("<testcase name='{i}' status='{outcome}'/>"));
+    }
+    xml.push_str("</testsuite>");
+    report_run(dir.path(), "first", json!(cases), &xml);
+    let result = run(dir.path(), STRICT, 1);
+    let coverage = &result["data"]["coverage"];
+    for (key, start) in [("failed", 0), ("skipped", 10), ("missing", 20)] {
+        assert_eq!(
+            coverage[key],
+            json!((start..start + 10).collect::<Vec<_>>())
+        );
+    }
+}
 
 #[test]
 fn expected_cases_check_every_gap_even_after_failure() {

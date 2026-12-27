@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -51,34 +52,54 @@ fn discover_nearest_workflows_without_following_links() {
 }
 
 #[test]
-fn combined_preserves_failures_even_when_waived() {
-    let t = tempfile::tempdir().unwrap();
-    let p = t.path().canonicalize().unwrap();
-    let repo = p.join("repo");
-    fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(&repo)
-            .args(args)
+fn denials_include_overrides_even_without_a_default_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut expected = Vec::new();
+    for name in ["AGENTS.override.md", "AGENTS.md"] {
+        fs::write(root.join(name), "private").unwrap();
+        expected.push(root.join(name));
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-workspace"))
+            .current_dir(&root)
+            .args(["--brief", "--denials"])
             .output()
             .unwrap();
         assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "--template="]);
-    git(&[
-        "-c",
-        "user.name=Demo",
-        "-c",
-        "user.email=demo@example.org",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "fixture",
-    ]);
-    let rev = git(&["rev-parse", "HEAD"]);
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["paths"], json!(expected));
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn checkout(p: &Path) -> (PathBuf, Value) {
+    let repo = p.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--template="]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    let rev = git(&repo, &["rev-parse", "HEAD"]);
     let criteria = json!({"schema_version":1,"revision":rev,"run_id":"job","task":"test","target":"local","digest":format!("sha256:{}","d".repeat(64)),"since":"2026-01-01T00:00:00Z","requirements":[{"id":"AC","text":"Tests","checks":["tests"]}]});
     fs::write(repo.join("requirements"), criteria.to_string()).unwrap();
     fs::write(
@@ -86,6 +107,15 @@ fn combined_preserves_failures_even_when_waived() {
         r#"{"schema_version":1,"observations":[]}"#,
     )
     .unwrap();
+    (repo, criteria)
+}
+
+#[test]
+fn combined_preserves_failures_even_when_waived() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().canonicalize().unwrap();
+    let (repo, mut waiver) = checkout(&p);
+    let rev = waiver["revision"].as_str().unwrap().to_owned();
     let report = |content: &str| {
         let xml =
             format!(r#"<testsuite><testcase name="example">{content}</testcase></testsuite>"#);
@@ -131,6 +161,7 @@ fn combined_preserves_failures_even_when_waived() {
     let saved: Value = serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
     assert_eq!(saved["inputs"]["checkout"], json!(repo));
     assert_eq!(saved["inputs"]["reports"], json!(["report.xml"]));
+    assert!(saved["inputs"].get("expected_cases").is_none());
     assert_eq!(
         fs::metadata(&handoff).unwrap().permissions().mode() & 0o777,
         0o600
@@ -157,18 +188,21 @@ fn combined_preserves_failures_even_when_waived() {
     verify(2, "missing report");
     fs::rename(p.join("copy.xml"), repo.join("report.xml")).unwrap();
     verify(0, "");
-    git(&[
-        "-c",
-        "user.name=Demo",
-        "-c",
-        "user.email=demo@example.org",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "new",
-    ]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "new",
+        ],
+    );
     verify(2, "revision changed");
-    git(&["checkout", "--detach", &rev]);
+    git(&repo, &["checkout", "--detach", &rev]);
     run("repo/invalid", 2);
     assert!(!repo.join("invalid").exists());
     assert_eq!(
@@ -178,21 +212,15 @@ fn combined_preserves_failures_even_when_waived() {
     fs::write(repo.join("report.xml"), "<testsuite/>").unwrap();
     run("empty", 3);
     report("<failure/>");
-    let mut waiver = criteria;
     waiver["requirements"][0] =
         json!({"id":"AC","text":"Tests","checks":[],"not_applicable":"example"});
     fs::write(repo.join("requirements"), waiver.to_string()).unwrap();
     run("failed", 1);
     report("");
+    run("waived", 0);
     waiver["run_id"] = json!("another-job");
     fs::write(repo.join("requirements"), waiver.to_string()).unwrap();
-    run("waived", 0);
-    let mismatch = Command::new(env!("CARGO_BIN_EXE_agent-check"))
-        .current_dir(&p)
-        .args(["--verify", "waived"])
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(2));
+    let mismatch = run("wrong-run", 2);
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("provenance"));
     for (stage, code) in [("context", "0"), ("tests", "1"), ("evidence", "0")] {
         let path = p.join("failed").join(stage);
@@ -203,6 +231,84 @@ fn combined_preserves_failures_even_when_waived() {
             code
         );
         assert!(path.with_extension("json").is_file() && path.with_extension("stderr").is_file());
+    }
+}
+
+#[test]
+fn handoff_checks_planned_cases_and_the_tested_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, criteria) = checkout(&root);
+    let run = |dir: &str, code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+            .current_dir(&repo)
+            .args(["--expected-cases", "cases"])
+            .arg(root.join(dir))
+            .args(["requirements", "obs", "run", "report.xml"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(root.join(dir).join("handoff.json").exists(), code == 0);
+    };
+    let verify = |code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+            .current_dir(&root)
+            .args(["--verify", "ok"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    };
+    let mut cases = json!({"run_id":"job","task":"test","revision":criteria["revision"],
+        "cases":[["","","a"],["","","b"]]});
+    fs::write(repo.join("cases"), cases.to_string()).unwrap();
+    let xml = "<testsuite><testcase name='a'/></testsuite>";
+    let shard = |path: &str, text: &str| json!({"path":path,"sha256":format!("{:x}", Sha256::digest(text))});
+    let mut manifest = json!({"run_id":"job","task":"test","revision":criteria["revision"],
+        "reports":[shard("report.xml",xml)]});
+    fs::write(repo.join("report.xml"), xml).unwrap();
+    fs::write(repo.join("run"), manifest.to_string()).unwrap();
+    run("missing", 3);
+    let tests: Value =
+        serde_json::from_slice(&fs::read(root.join("missing/tests.json")).unwrap()).unwrap();
+    assert_eq!(tests["data"]["coverage"]["missing"], json!([1]));
+    cases["cases"] = json!([["", "", "a"]]);
+    fs::write(repo.join("cases"), cases.to_string()).unwrap();
+    fs::write(repo.join("app"), "old").unwrap();
+    manifest["inputs"] = json!([shard("app", "old")]);
+    fs::write(repo.join("run"), manifest.to_string()).unwrap();
+    run("ok", 0);
+    verify(0);
+    let result: Value =
+        serde_json::from_slice(&fs::read(root.join("ok/tests.json")).unwrap()).unwrap();
+    assert_eq!(result["data"]["provenance"]["input_count"], 1);
+    assert_eq!(
+        result["data"]["provenance"]["manifest_sha256"],
+        format!("{:x}", Sha256::digest(manifest.to_string()))
+    );
+    assert_eq!(result["data"]["coverage"]["expected"], 1);
+    fs::write(repo.join("app"), "new").unwrap();
+    verify(2);
+    run("drift", 3);
+    fs::remove_file(repo.join("app")).unwrap();
+    run("absent", 3);
+    fs::write(repo.join("app"), "old").unwrap();
+    verify(0);
+    fs::write(repo.join("cases"), format!("{cases}\n")).unwrap();
+    verify(2);
+    symlink("app", repo.join("link")).unwrap();
+    for (name, invalid) in [
+        (
+            "duplicate",
+            json!([shard("app", "old"), shard("./app", "old")]),
+        ),
+        ("parent", json!([shard("../app", "old")])),
+        ("symlink", json!([shard("link", "old")])),
+        ("null", Value::Null),
+        ("empty", json!([])),
+    ] {
+        manifest["inputs"] = invalid;
+        fs::write(repo.join("run"), manifest.to_string()).unwrap();
+        run(name, 2);
     }
 }
 

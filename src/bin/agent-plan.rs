@@ -13,6 +13,7 @@ use std::{
 };
 
 const TOOL: &str = "agent-plan";
+const FINISH: &str = "Run finish PASS EVIDENCE with a separate acceptance report.";
 const HELP: &str = "agent-plan FILE COMMAND [--brief]
 agent-plan --markdown FILE.plan COMMAND
 Markdown mode writes FILE.md and accepts one shell-quoted command per batch line.
@@ -80,7 +81,15 @@ fn dependencies(args: &[&str]) -> Result<Ids, String> {
 
 // Non-file references (e.g. ci:build/42) are opaque. Reports need not exist yet.
 fn evidence_path(base: &Path, reference: &str) -> Option<PathBuf> {
-    if reference.split('/').next()?.contains(':') {
+    if let Some((scheme, _)) = reference.split_once(':')
+        && scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    {
         return None;
     }
     let path = base.join(reference);
@@ -99,28 +108,31 @@ fn evidence_path(base: &Path, reference: &str) -> Option<PathBuf> {
 }
 
 impl Plan {
-    fn separate(&self, base: &Path, evidence: &str) -> bool {
+    fn acceptance_conflict(&self, base: &Path, evidence: &str) -> Option<String> {
         let evidence = evidence.trim();
         let path = evidence_path(base, evidence);
         let metadata = path.as_ref().and_then(|p| p.metadata().ok());
-        self.items.values().all(|item| {
-            let State::Verified(proof) = &item.state else {
-                return true;
-            };
-            let proof = proof.trim();
-            if evidence == proof {
-                return false;
-            }
-            let (Some(path), Some(other)) = (&path, evidence_path(base, proof)) else {
-                return true;
-            };
-            path != &other
-                && !metadata.as_ref().is_some_and(|m| {
-                    other
-                        .metadata()
-                        .is_ok_and(|n| (m.dev(), m.ino()) == (n.dev(), n.ino()))
-                })
-        })
+        self.items
+            .iter()
+            .find(|(_, item)| {
+                let State::Verified(proof) = &item.state else {
+                    return false;
+                };
+                let proof = proof.trim();
+                if evidence == proof {
+                    return true;
+                }
+                let (Some(path), Some(other)) = (&path, evidence_path(base, proof)) else {
+                    return false;
+                };
+                path == &other
+                    || metadata.as_ref().is_some_and(|m| {
+                        other
+                            .metadata()
+                            .is_ok_and(|n| (m.dev(), m.ino()) == (n.dev(), n.ino()))
+                    })
+            })
+            .map(|(id, _)| format!("Acceptance reuses evidence for item {id}. {FINISH}"))
     }
 
     fn ready(&self, item: &Item) -> bool {
@@ -168,8 +180,11 @@ impl Plan {
         };
         let id = *id;
         if let ("finish", "PASS", [evidence]) = (*op, id, rest) {
-            if !self.complete() || evidence.trim() == "-" || !self.separate(base, evidence) {
+            if !self.complete() || evidence.trim() == "-" {
                 return Err("Verify all live items and supply separate acceptance evidence".into());
+            }
+            if let Some(error) = self.acceptance_conflict(base, evidence) {
+                return Err(error);
             }
             self.acceptance = Some(evidence.to_string());
             return Ok(());
@@ -461,11 +476,11 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
         }
     }
     ready.sort_by_key(|id| plan.items[*id].priority);
-    if plan
+    let conflict = plan
         .acceptance
         .as_ref()
-        .is_some_and(|e| !plan.separate(&base, e))
-    {
+        .and_then(|e| plan.acceptance_conflict(&base, e));
+    if conflict.is_some() {
         plan.acceptance = None;
     }
     let finished = plan.acceptance.is_some() && plan.complete();
@@ -475,6 +490,21 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
         ((100 * passed + weight / 2) / weight.max(1)).min(99)
     };
     let code = if op == "check" && !finished { 3 } else { 0 };
+    let next = (code == 3).then(|| {
+        if let Some(message) = conflict {
+            message
+        } else if total == 0 {
+            "No live items. Run add ID RESULT CHECK WEIGHT.".into()
+        } else if verified == total {
+            FINISH.into()
+        } else if let Some(id) = ready.first() {
+            format!("Run start {id} OWNER.")
+        } else if let Some((id, _)) = attempts.first_key_value() {
+            format!("Complete the check for item {id} and run verify {id} TOKEN EVIDENCE.")
+        } else {
+            "Run show to see blocked items and resolve their blockers.".into()
+        }
+    });
     if md {
         let progress = format!("{percent}% · {verified}/{total} verified");
         let text = markdown::render(&plan, &progress);
@@ -501,10 +531,16 @@ fn run(args: &[String], md: bool) -> Result<(u8, serde_json::Value), String> {
                     &stale
                 )
             );
+            if let Some(message) = next {
+                println!("next {message}");
+            }
         }
         return Ok((code, serde_json::Value::Null));
     }
     let mut data = json!({"percent":percent,"verified":verified,"total":total,"attempts":attempts,"ready":ready,"finished":finished,"stale":stale});
+    if let Some(message) = next {
+        data["next"] = json!(message);
+    }
     if !brief() || op == "show" {
         data["plan"] = json!(plan);
     }

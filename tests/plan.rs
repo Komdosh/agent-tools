@@ -44,6 +44,12 @@ fn stale_attempts_cannot_complete_work() {
         0,
     );
     let first = initial["attempts"]["A"].as_str().unwrap();
+    assert!(
+        call(&["check"], 3)["next"]
+            .as_str()
+            .unwrap()
+            .contains("verify A")
+    );
     assert_eq!(call(&["start", "A", "worker"], 0)["attempts"]["A"], first);
     call(&["start", "B", "worker"], 2);
     let next = call(&["start", "A", "other"], 0);
@@ -63,18 +69,39 @@ fn stale_attempts_cannot_complete_work() {
     let test = call(&["start", "B", "worker"], 0);
     let b = test["attempts"]["B"].as_str().unwrap();
     call(&["verify", "B", b, "tests"], 0);
-    assert_eq!(call(&["check"], 3)["percent"], 99);
+    let pending = call(&["check"], 3);
+    assert_eq!(pending["percent"], 99);
+    assert!(pending["next"].as_str().unwrap().contains("finish PASS"));
     call(&["finish", "PASS", "tests"], 2);
     call(&["finish", "PASS", "acceptance"], 0);
     call(&["priority", "A", "P0"], 0);
-    assert_eq!(call(&["check"], 0)["percent"], 100);
+    let done = call(&["check"], 0);
+    assert_eq!(done["percent"], 100);
+    assert!(done.get("next").is_none());
     assert_eq!(call(&["show"], 0)["plan"]["acceptance"], "acceptance");
     assert_eq!(
         call(&["reopen", "A", "changed"], 0)["stale"],
         json!(["A", "B"])
     );
-    assert_eq!(call(&["check"], 3)["percent"], 0);
+    let reopened = call(&["check"], 3);
+    assert_eq!(reopened["percent"], 0);
+    assert!(reopened["next"].as_str().unwrap().contains("start A"));
     call(&["verify", "B", b, "tests"], 2);
+    call(&["block", "A", "missing input"], 0);
+    assert!(
+        call(&["check"], 3)["next"]
+            .as_str()
+            .unwrap()
+            .contains("blocked")
+    );
+    call(&["retire", "B", "cancelled"], 0);
+    call(&["retire", "A", "cancelled"], 0);
+    assert!(
+        call(&["check"], 3)["next"]
+            .as_str()
+            .unwrap()
+            .contains("add ID")
+    );
 }
 
 #[test]
@@ -131,6 +158,34 @@ fn concurrent_adds_survive_and_priority_orders_ready_items() {
 }
 
 #[test]
+fn timestamped_report_is_a_path() {
+    let dir = tempdir().unwrap();
+    let report = "2026-12-27T18:30Z.xml";
+    fs::write(dir.path().join(report), "item").unwrap();
+    let start = run(
+        &dir,
+        &["batch"],
+        r#"[["add","A","Test","OK","1"],["start","A","tester"]]"#,
+        0,
+    );
+    let token = start["attempts"]["A"].as_str().unwrap();
+    run(&dir, &["verify", "A", token, report], "", 0);
+    let before = fs::read(dir.path().join("plan")).unwrap();
+    run(&dir, &["finish", "PASS", &format!("./{report}")], "", 2);
+    assert_eq!(before, fs::read(dir.path().join("plan")).unwrap());
+    let check = command(&dir).arg("check").output().unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    let full: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(full["data"]["percent"], 99);
+    assert!(
+        full["data"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("finish PASS")
+    );
+}
+
+#[test]
 fn acceptance_rejects_file_aliases_but_keeps_opaque_references() {
     let dir = tempdir().unwrap();
     let call = |args: &[&str], code| run(&dir, args, "", code);
@@ -161,7 +216,10 @@ fn acceptance_rejects_file_aliases_but_keeps_opaque_references() {
     }
     call(&["finish", "PASS", "other"], 0);
     fs::hard_link(&report, dir.path().join("other")).unwrap();
-    assert_eq!(call(&["check"], 3)["percent"], 99);
+    let alias = call(&["check"], 3);
+    assert_eq!(alias["percent"], 99);
+    let next = alias["next"].as_str().unwrap();
+    assert!(next.contains("item Q") && next.contains("finish PASS"));
     assert_eq!(call(&["priority", "Q", "P5"], 0)["percent"], 99);
     assert_eq!(call(&["priority", "Q", "P0"], 0)["percent"], 99);
     call(&["reopen", "Q", "retry"], 0);

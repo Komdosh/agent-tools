@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -13,6 +14,7 @@ Example: agent-test-results --input reports --run-manifest run.json --limit 5
 Pass XCTest JSON or a macOS .xcresult bundle explicitly (requires Xcode for bundles).
 Repeat --input to combine tasks. Maximum 64 option/value pairs, 512 reports.
 Pass task directories for large runs. Counts alone cannot prove freshness.
+Optional manifest inputs bind local files to their pre-run SHA-256 digests.
 --diagnostics  Group all failed attempts by category with a sample location.
 --expected-cases FILE  Check exact planned JUnit cases with --run-manifest.
 Use sorted source numbers and byte offsets to locate failures. See docs/reports.md.";
@@ -428,6 +430,12 @@ struct Manifest {
     revision: String,
     task: String,
     reports: Vec<Shard>,
+    #[serde(default, deserialize_with = "present_inputs")]
+    inputs: Option<Vec<Shard>>,
+}
+// An explicit null must not silently disable the requested input check.
+fn present_inputs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Shard>>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,12 +443,36 @@ struct Shard {
     path: PathBuf,
     sha256: String,
 }
+
+fn manifest_files(entries: Vec<Shard>) -> Option<BTreeMap<PathBuf, String>> {
+    if entries.is_empty() || entries.len() > 512 {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        if entry.path.is_absolute()
+            || entry.path.as_os_str().is_empty()
+            || !safe_path(&entry.path)
+            || entry.sha256.len() != 64
+            || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || files
+                .insert(cwd.join(entry.path), entry.sha256.to_ascii_lowercase())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(files)
+}
+
 fn validate(
     path: &Path,
     actual: &BTreeMap<PathBuf, String>,
     reports: &mut Reports,
 ) -> Option<Value> {
-    let m: Manifest = serde_json::from_slice(&read_file(path)?).ok()?;
+    let manifest = read_file(path)?;
+    let m: Manifest = serde_json::from_slice(&manifest).ok()?;
     for field in [&m.run_id, &m.revision, &m.task] {
         if field.is_empty()
             || field.len() > 256
@@ -452,22 +484,25 @@ fn validate(
             return None;
         }
     }
-    if m.reports.is_empty() || m.reports.len() > 512 {
-        return None;
-    }
-    let mut expected = BTreeMap::new();
-    let cwd = std::env::current_dir().ok()?;
-    for entry in m.reports {
-        if entry.path.is_absolute()
-            || entry.path.as_os_str().is_empty()
-            || !safe_path(&entry.path)
-            || entry.sha256.len() != 64
-            || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || expected
-                .insert(cwd.join(entry.path), entry.sha256.to_ascii_lowercase())
-                .is_some()
-        {
-            return None;
+    let expected = manifest_files(m.reports)?;
+    let mut binding = json!({"run_id":m.run_id,"task":m.task,"revision":m.revision,"matched":true});
+    if let Some(inputs) = m.inputs {
+        let files = manifest_files(inputs)?;
+        binding["input_count"] = json!(files.len());
+        binding["manifest_sha256"] = json!(format!("{:x}", Sha256::digest(&manifest)));
+        let mut remaining = 128usize << 20;
+        for (file, digest) in files {
+            if file.try_exists().ok()? {
+                let bytes = read_file(&file)?;
+                remaining = remaining.checked_sub(bytes.len())?;
+                if format!("{:x}", Sha256::digest(&bytes)) == digest {
+                    continue;
+                }
+            }
+            reports
+                .warnings
+                .insert("manifest: missing or changed tested input".into());
+            return Some(Value::Null);
         }
     }
     if &expected != actual || actual.len() != reports.source {
@@ -476,7 +511,7 @@ fn validate(
             .insert("manifest: missing, unexpected or mismatched report".into());
         return Some(Value::Null);
     }
-    Some(json!({"run_id":m.run_id,"task":m.task,"revision":m.revision,"matched":true}))
+    Some(binding)
 }
 
 fn export_bundle(path: &Path) -> Option<Vec<u8>> {
@@ -579,12 +614,22 @@ fn main() {
     }
     let mut sources = vec![];
     let mut remaining = 128usize << 20;
+    let mut junit_files = HashSet::new();
     for path in files {
+        let metadata = path.metadata();
+        let bundle = path.extension().is_some_and(|s| s == "xcresult")
+            && metadata.as_ref().is_ok_and(|m| m.is_dir());
+        let apple = bundle || path.extension().is_some_and(|s| s == "json");
+        if !apple
+            && let Ok(meta) = &metadata
+            && meta.is_file()
+            && !junit_files.insert((meta.dev(), meta.ino()))
+        {
+            continue;
+        }
         reports.source += 1;
         let mut source = json!({"id":reports.source});
-        let bundle = path.is_dir() && path.extension().is_some_and(|s| s == "xcresult");
-        let apple = bundle || path.extension().is_some_and(|s| s == "json");
-        if !path.exists() {
+        if metadata.is_err() {
             reports.warn("missing report")
         } else if bundle && collect(&path, 1, &mut BTreeSet::new(), &mut budget).is_err() {
             reports.reject("unsafe or excessive bundle");
@@ -664,7 +709,20 @@ fn main() {
                     .warnings
                     .insert("expected cases: missing or skipped".into());
             }
-            data["coverage"] = json!({"sha256":hash,"expected":plan.cases.len(),"missing":missing,"failed":failed_cases,"skipped":skipped_cases});
+            data["coverage"] = json!({"sha256":hash,"expected":plan.cases.len()});
+            for (key, indexes) in [
+                ("missing", missing),
+                ("failed", failed_cases),
+                ("skipped", skipped_cases),
+            ] {
+                data["coverage"][key] = if brief() {
+                    let count = indexes.len();
+                    let shown = count.min(5);
+                    json!({"count":count,"sample":&indexes[..shown],"omitted":count-shown})
+                } else {
+                    json!(indexes)
+                };
+            }
         }
     }
     if passed + failed == 0 {

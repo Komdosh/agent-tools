@@ -13,8 +13,10 @@ use std::{
 };
 
 const STATES: [&str; 4] = ["pass", "fail", "invalid", "incomplete"];
-const USAGE: &str = "agent-check OUT CRITERIA OBSERVATIONS MANIFEST REPORT...
+const USAGE: &str =
+    "agent-check [--expected-cases FILE] OUT CRITERIA OBSERVATIONS MANIFEST REPORT...
 Run at the checkout root. Use a fresh directory outside it.
+Use --expected-cases for exact JUnit coverage. Include inputs in MANIFEST to bind tested files.
 agent-check --verify OUT
 Recheck a trusted, successful handoff from any directory without changing OUT.";
 
@@ -26,6 +28,9 @@ struct Inputs {
     observations: String,
     manifest: String,
     reports: Vec<String>,
+    // Keep the serialized inputs digest identical for pre-inventory handoffs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_cases: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,7 +53,14 @@ fn hashes(out: &Path, inputs: &Inputs) -> io::Result<BTreeMap<String, String>> {
         ("criteria", &inputs.criteria),
         ("observations", &inputs.observations),
         ("manifest", &inputs.manifest),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        inputs
+            .expected_cases
+            .as_ref()
+            .map(|p| ("expected_cases", p)),
+    ) {
         hashes.insert(name.into(), digest(&read(&inputs.checkout.join(path))?));
     }
     for stage in ["context", "tests", "evidence"] {
@@ -78,7 +90,9 @@ fn stage(mut command: Command, out: &Path, name: &str, verify: bool) -> io::Resu
         {
             let reason = match name {
                 "context" => "original checkout or revision changed, inspect context.json",
-                "tests" => "missing or changed reports, check original manifest and report paths",
+                "tests" => {
+                    "missing or changed reports or tested inputs, check the original manifest"
+                }
                 _ => "decision changed, check original criteria and observations",
             };
             return Err(io::Error::other(reason));
@@ -109,7 +123,7 @@ fn stage(mut command: Command, out: &Path, name: &str, verify: bool) -> io::Resu
     Ok(code as u8)
 }
 
-fn check(out: &Path, args: &[String]) -> io::Result<u8> {
+fn check(out: &Path, args: &[String], expected_cases: Option<&str>) -> io::Result<u8> {
     let bin = env::current_exe()?.canonicalize()?;
     let bin = bin.parent().unwrap();
     let verify = args.is_empty();
@@ -130,6 +144,7 @@ fn check(out: &Path, args: &[String]) -> io::Result<u8> {
                 observations: args[1].clone(),
                 manifest: args[2].clone(),
                 reports: args[3..].to_vec(),
+                expected_cases: expected_cases.map(str::to_owned),
             },
             None,
         )
@@ -149,9 +164,11 @@ fn check(out: &Path, args: &[String]) -> io::Result<u8> {
         ));
     }
     if let Some(expected) = expected {
-        if !(1..=63).contains(&inputs.reports.len())
+        if inputs.reports.is_empty()
+            || inputs.reports.len() + usize::from(inputs.expected_cases.is_some()) > 63
             || [&inputs.criteria, &inputs.observations, &inputs.manifest]
                 .into_iter()
+                .chain(&inputs.expected_cases)
                 .chain(&inputs.reports)
                 .any(|v| v.is_empty() || v.starts_with('-') || v.len() > 4096)
         {
@@ -197,6 +214,9 @@ fn check(out: &Path, args: &[String]) -> io::Result<u8> {
         &inputs.observations,
     ];
     let mut tests_args = vec!["--run-manifest", inputs.manifest.as_str()];
+    if let Some(cases) = &inputs.expected_cases {
+        tests_args.extend(["--expected-cases", cases]);
+    }
     for report in &inputs.reports {
         if !root.join(report).exists() {
             eprintln!(
@@ -214,10 +234,15 @@ fn check(out: &Path, args: &[String]) -> io::Result<u8> {
     let context = context?;
     if tests == 3 {
         eprintln!(
-            "agent-check: check missing or mismatched reports against MANIFEST at {root:?}; see tests.json warnings"
+            "agent-check: check reports, tested inputs and case coverage at {root:?}; see tests.json warnings"
         );
     }
-    if verify {
+    let evidence = run("evidence", "agent-evidence", &evidence_args)?;
+    let result = [2, 1, 3]
+        .into_iter()
+        .find(|c| [context, tests, evidence].contains(c))
+        .unwrap_or(0);
+    if result == 0 {
         // A waived test criterion can pass without checking the run identity.
         let criteria: Value = serde_json::from_slice(&read(&root.join(&inputs.criteria))?)?;
         let results: Value = serde_json::from_slice(&read(&tests_file)?)?;
@@ -234,11 +259,6 @@ fn check(out: &Path, args: &[String]) -> io::Result<u8> {
             ));
         }
     }
-    let evidence = run("evidence", "agent-evidence", &evidence_args)?;
-    let result = [2, 1, 3]
-        .into_iter()
-        .find(|c| [context, tests, evidence].contains(c))
-        .unwrap_or(0);
     if result == 0 && !verify {
         let handoff = Handoff {
             sha256: hashes(out, &inputs)?,
@@ -273,10 +293,18 @@ fn main() {
         return;
     }
     let valid = |v: &String| !v.is_empty() && !v.starts_with('-');
-    let result = match args.as_slice() {
-        [flag, out] if flag == "--verify" && valid(out) => check(Path::new(out), &[]),
+    let (inventory, args) = match args.as_slice() {
+        [flag, file, rest @ ..] if flag == "--expected-cases" && valid(file) => {
+            (Some(file.as_str()), rest)
+        }
+        args => (None, args),
+    };
+    let result = match args {
+        [flag, out] if inventory.is_none() && flag == "--verify" && valid(out) => {
+            check(Path::new(out), &[], None)
+        }
         [out, rest @ ..] if rest.len() >= 4 && args.iter().all(valid) => {
-            check(Path::new(out), rest)
+            check(Path::new(out), rest, inventory)
         }
         [_, _, _, _] if args.iter().all(valid) => Err(io::Error::other(
             "missing reports; append at least one report file or task directory after MANIFEST",

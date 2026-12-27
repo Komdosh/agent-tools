@@ -31,6 +31,21 @@ Use one [requirements document](../schemas/requirements.json) per revision, run,
 
 All checks in a criterion are mandatory. Use distinct IDs and up to 128 criteria. A waiver requires a reason and an empty check list. Omit `endpoint` and `field` if no criterion needs HTTP. A separate document is needed to evaluate another endpoint or field. The revision is a full lowercase Git object ID. IDs use letters and digits from ASCII or `_.:-` and are at most 128 characters long.
 
+### Require specific sources
+
+Use the optional `required_sources` map when different jobs or probes supply the same check. For example, these criteria share a CI run.
+
+```json
+[
+  {"id":"A","text":"Unit tests","checks":["ci"],"required_sources":{"ci":["unit"]}},
+  {"id":"B","text":"Both suites","checks":["ci"],"required_sources":{"ci":["unit","integration"]}}
+]
+```
+
+If only `unit` passes and `integration` is missing, A passes and B stays unverified. If `integration` fails, B fails. Each named source must supply a matching, passing observation for that check. Other sources cannot satisfy or fail the selected check. Full results reference only the selected observations for that check, including mismatches.
+
+Each map key must appear in that criterion's `checks`. Use `ci`, `merge`, `artifact`, `deployment` or `http`. The `tests` check reads a separate test result. List 1 to 512 distinct source IDs per key. Omit the map when no sources are required.
+
 ## Supply observations
 
 The [observations document](../schemas/observations.json) accepts up to 512 records. Each record identifies its source, check, run, revision, target and measurement time. Use a distinct source ID per check and measurement. An optional HTTP(S) URL stays in the input and can be found through the record index.
@@ -65,7 +80,7 @@ Use the same revision, run and target on every observation. Records outside that
 
 ## Interpret results
 
-Read the overall exit code first. Invalid input or conflicting records (2) outrank a confirmed failure (1), which outranks incomplete evidence (3). Exit 0 means every criterion passed or has an explicit waiver. Multiple outcomes for the same matching check must agree. Conflicting artifact mappings for one run and duplicate source/check pairs are invalid.
+Read the overall exit code first. Invalid input or conflicting records (2) outrank a confirmed failure (1), which outranks incomplete evidence (3). Exit 0 means every criterion passed or has an explicit waiver. For checks without source selection, one matching pass suffices and matching outcomes must agree. Different sources may disagree only when every criterion using that check selects sources. Invalid observations, conflicting artifact mappings for one run and duplicate source/check pairs remain invalid across the whole document.
 
 Inspect `data.requirements` in ID order for `pass`, `fail`, `unverified` or `not_applicable`. A missing or mismatched context revision prevents acceptance of active criteria. Each check lists its reason and zero-based references into the result's `sources`. For an observation, follow `index` into the input's `observations` array. Failed checks remain visible alongside gaps. Only use partial results from an invalid document for diagnosis.
 

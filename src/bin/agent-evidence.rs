@@ -1,7 +1,7 @@
 use agent_tools::{args, emit, invalid, read_file};
 use serde::{
     Deserialize,
-    de::{DeserializeOwned, IgnoredAny},
+    de::{DeserializeOwned, Error, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +15,7 @@ const HELP: &str = "Evaluate local requirements against recorded checks. No netw
 agent-evidence --requirements criteria.json --context context.json --tests tests.json --observations checks.json
 Use agent-context and agent-test-results v1 output. See docs/evidence.md for input formats.";
 const CHECKS: [&str; 6] = ["tests", "ci", "merge", "artifact", "deployment", "http"];
+const MAX_OBSERVATIONS: usize = 512;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +37,43 @@ struct Criterion {
     id: String,
     text: String,
     checks: Vec<String>,
+    #[serde(default, deserialize_with = "required_sources")]
+    required_sources: BTreeMap<String, Vec<String>>,
     not_applicable: Option<String>,
+}
+
+// A plain map silently replaces a repeated check, which could drop required jobs.
+fn required_sources<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
+    struct Sources;
+    impl<'de> Visitor<'de> for Sources {
+        type Value = BTreeMap<String, Vec<String>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("observation checks and their required source IDs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut checks = BTreeMap::new();
+            while let Some((check, ids)) = map.next_entry::<String, Vec<String>>()? {
+                if check == "tests"
+                    || !CHECKS.contains(&check.as_str())
+                    || !(1..=MAX_OBSERVATIONS).contains(&ids.len())
+                    || !ids.iter().all(|s| id(s))
+                    || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+                    || checks.insert(check, ids).is_some()
+                {
+                    return Err(A::Error::custom("invalid or duplicate source selection"));
+                }
+            }
+            if checks.is_empty() {
+                return Err(A::Error::custom("empty source selection"));
+            }
+            Ok(checks)
+        }
+    }
+    input.deserialize_map(Sources)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +167,7 @@ impl Plan {
                 id(&c.id)
                     && ids.insert(&c.id)
                     && label(&c.text)
+                    && c.required_sources.keys().all(|k| c.checks.contains(k))
                     && match &c.not_applicable {
                         Some(why) => label(why) && c.checks.is_empty(),
                         None => {
@@ -172,14 +210,33 @@ struct Evidence {
     failed: bool,
     gap: Option<&'static str>,
 }
+type Outcome = Result<bool, &'static str>;
+type Observations<'a> = BTreeMap<(&'a str, &'a str), Vec<(usize, Outcome)>>;
 impl Evidence {
-    fn add(&mut self, index: usize, result: Result<bool, &'static str>) {
+    fn add(&mut self, index: usize, result: Outcome) {
         self.sources.push(index);
         match result {
             Ok(true) => self.passed = true,
             Ok(false) => self.failed = true,
             Err(reason) => self.gap = Some(reason),
         }
+    }
+    fn selected(kind: &str, required: &[String], observations: &Observations) -> Self {
+        let mut evidence = Self::default();
+        for id in required {
+            if let Some(matches) = observations.get(&(kind, id.as_str())) {
+                for &(index, outcome) in matches {
+                    evidence.add(index, outcome);
+                }
+                if matches.len() > 1 {
+                    evidence.gap = Some("duplicate observation");
+                }
+            }
+        }
+        evidence.passed =
+            !evidence.failed && evidence.gap.is_none() && evidence.sources.len() == required.len();
+        evidence.sources.sort_unstable();
+        evidence
     }
     fn status(&self) -> &'static str {
         if self.failed {
@@ -206,11 +263,7 @@ impl Evidence {
     }
 }
 impl Observation {
-    fn evaluate(
-        &self,
-        p: &Plan,
-        since: OffsetDateTime,
-    ) -> Option<(&'static str, Result<bool, &'static str>)> {
+    fn evaluate(&self, p: &Plan, since: OffsetDateTime) -> Option<(&'static str, Outcome)> {
         let at = timestamp(&self.at)?;
         if self.at.len() > 64
             || !id(&self.source)
@@ -432,7 +485,9 @@ fn main() {
         warnings.push("Context revision missing or mismatched.".into())
     }
     let records = match load::<Records>(&files, flags[3]) {
-        Some(r) if r.schema_version == 1 && r.observations.len() <= 512 => r.observations,
+        Some(r) if r.schema_version == 1 && r.observations.len() <= MAX_OBSERVATIONS => {
+            r.observations
+        }
         _ => {
             bad = true;
             warnings.push("Check --observations document.".into());
@@ -444,7 +499,7 @@ fn main() {
     let mut sources = Vec::with_capacity(if brief { 2 } else { records.len() + 2 });
     sources.push(Source::Input { input: "context" });
     sources.push(Source::Input { input: "tests" });
-    let mut seen = BTreeSet::new();
+    let mut seen = Observations::new();
     let mut artifact = None;
     let mut artifact_conflict = false;
     for (i, record) in records.iter().enumerate() {
@@ -457,10 +512,12 @@ fn main() {
             warnings.push(format!("Invalid observations[{i}]."));
             continue;
         };
-        if !seen.insert((&o.source, kind)) {
+        let matches = seen.entry((kind, &o.source)).or_default();
+        if !matches.is_empty() {
             bad = true;
             warnings.push(format!("Duplicate source for {kind} at observations[{i}]."));
         }
+        matches.push((sources.len(), result));
         if let Fact::Artifact { digest } = &o.fact
             && (result.is_ok() || result == Err("digest mismatch"))
             && artifact.replace(digest).is_some_and(|h| h != digest)
@@ -500,13 +557,19 @@ fn main() {
         }
     }
     if artifact_conflict {
-        let evidence = checks.entry("artifact").or_default();
-        evidence.passed = false;
-        evidence.gap = Some("conflicting artifacts");
         warnings.push("Conflicting artifacts for this run.".into());
     }
     for (k, v) in &checks {
         if v.failed && v.passed {
+            let mut consumers = p
+                .requirements
+                .iter()
+                .filter(|c| c.checks.iter().any(|key| key == k))
+                .peekable();
+            if consumers.peek().is_some() && consumers.all(|c| c.required_sources.contains_key(*k))
+            {
+                continue;
+            }
             bad = true;
             warnings.push(format!("Conflicting {k} outcomes."))
         }
@@ -527,7 +590,17 @@ fn main() {
             if !c.checks.iter().any(|key| key == k) {
                 continue;
             }
-            let e = checks.entry(k).or_default();
+            let mut selected;
+            let e = if let Some(ids) = c.required_sources.get(k) {
+                selected = Evidence::selected(k, ids, &seen);
+                &mut selected
+            } else {
+                checks.entry(k).or_default()
+            };
+            if k == "artifact" && artifact_conflict {
+                e.passed = false;
+                e.gap = Some("conflicting artifacts");
+            }
             negative |= e.failed;
             missing |= !e.passed;
             if brief {

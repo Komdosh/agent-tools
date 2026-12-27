@@ -27,13 +27,17 @@ short assignment results. Full results put these fields under `data`. Save the
 original tokens so a late reply cannot be credited to a replacement worker.
 Use a separate whole-task verdict identifying the tested candidate for acceptance.
 Record completion only if both `finish` and `check` exit 0. A rejected finish leaves the
-plan unchanged. If a stored verdict aliases an item report, `check` returns 3.
+plan unchanged. If a stored verdict aliases an item report, `check` returns 3
+and identifies the conflicting item.
 
 Evidence strings are references. Relative paths start at the plan directory
 (or the task root for a Markdown session at `tasks/execution.plan`).
 Comparison trims whitespace, normalizes path components and checks file identity
-for existing aliases, including symlinks and hard links. References with a scheme
-such as `ci:run/42` are compared as text. The command does not read report contents
+for existing aliases, including symlinks and hard links. A scheme starts with an
+ASCII letter, followed by any ASCII letters, digits, `+`, `-` or `.` and a colon.
+Thus `ci:run/42` is compared as text and `2026-12-27T18:30Z.xml` as a path.
+Prefix a local filename that resembles a scheme with `./`, e.g. `./report:42.xml`.
+The command does not read report contents
 or authenticate workers. A copy does not establish independent acceptance.
 
 | Command after the path | Effect |
@@ -48,12 +52,14 @@ or authenticate workers. A copy does not establish independent acceptance.
 | `batch` | Apply an array of write commands from stdin in order. All arguments are JSON strings. A rejected command cancels the entire batch. |
 | `show` | Include the full checklist even in brief mode. |
 | `finish PASS EVIDENCE` | Require at least one live item, all live items verified and a separate acceptance reference. Priority changes preserve acceptance. Changes to scope, dependencies or item state clear it. |
-| `check` | Exit 3 until finished. |
+| `check` | Exit 3 until finished. Read `next` for the next action (`data.next` in full output). |
 
 Append `--brief` to omit the result envelope and, except for `show`, item details.
 `stale` lists item IDs whose earlier results or tokens became invalid in this call.
 `verified` and `total` count live items. The rounded percentage uses their weights
-and stops at 99 until acceptance. Exit 0 means the command succeeded. Invalid
+and stops at 99 until acceptance. At 99%, check whether all live items are
+verified. If so, `next` asks for a separate report with `finish PASS EVIDENCE`.
+Exit 0 means the command succeeded. Invalid
 commands, unreadable plans and storage errors exit 2.
 
 Plans and batches each allow 1 MiB and up to 1024 items or commands.

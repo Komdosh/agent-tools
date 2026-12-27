@@ -27,8 +27,20 @@
           "id":{"$ref":"#/$defs/id"},
           "text":{"$ref":"#/$defs/label"},
           "checks":{"type":"array", "uniqueItems":true, "items":{"enum":["tests","merge","ci","artifact","deployment","http"]}},
+          "required_sources":{
+            "type":"object", "minProperties":1,
+            "propertyNames":{"enum":["ci","merge","artifact","deployment","http"]},
+            "additionalProperties":{"type":"array", "minItems":1, "maxItems":512, "uniqueItems":true, "items":{"$ref":"#/$defs/id"}}
+          },
           "not_applicable":{"$ref":"#/$defs/label"}
         },
+        "allOf":[
+          {"if":{"required":["required_sources"],"properties":{"required_sources":{"required":["ci"]}}},"then":{"properties":{"checks":{"contains":{"const":"ci"}}}}},
+          {"if":{"required":["required_sources"],"properties":{"required_sources":{"required":["merge"]}}},"then":{"properties":{"checks":{"contains":{"const":"merge"}}}}},
+          {"if":{"required":["required_sources"],"properties":{"required_sources":{"required":["artifact"]}}},"then":{"properties":{"checks":{"contains":{"const":"artifact"}}}}},
+          {"if":{"required":["required_sources"],"properties":{"required_sources":{"required":["deployment"]}}},"then":{"properties":{"checks":{"contains":{"const":"deployment"}}}}},
+          {"if":{"required":["required_sources"],"properties":{"required_sources":{"required":["http"]}}},"then":{"properties":{"checks":{"contains":{"const":"http"}}}}}
+        ],
         "if":{"required":["not_applicable"]},
         "then":{"properties":{"checks":{"maxItems":0}}},
         "else":{"properties":{"checks":{"minItems":1}}}

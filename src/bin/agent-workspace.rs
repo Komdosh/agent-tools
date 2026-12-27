@@ -103,6 +103,7 @@ fn main() {
                     ".claude/settings.local.json",
                     ".codex/config.toml",
                     ".codex/rules",
+                    "AGENTS.override.md",
                     "AGENTS.md",
                     "CLAUDE.md",
                 ] {

@@ -128,6 +128,119 @@ fn delivery_is_independent_of_api() {
     );
 }
 #[test]
+fn ci_jobs_are_independent_and_all_required_sources_must_pass() {
+    let mut f = fixtures();
+    f[0]["requirements"] = json!([
+        {"id":"A","text":"Unit","checks":["ci"],"required_sources":{"ci":["unit"]}},
+        {"id":"B","text":"Integration","checks":["ci"],"required_sources":{"ci":["integration"]}},
+        {"id":"C","text":"Both","checks":["ci"],"required_sources":{"ci":["unit","integration"]}}
+    ]);
+    f[3]["observations"][0]["source"] = json!("unit");
+    f[3]["observations"][1]["source"] = json!("integration"); // Same ID, different check.
+    let missing = run(&f, 3);
+    let rows = &missing["data"]["requirements"];
+    assert_eq!(rows[0]["status"], "pass");
+    assert_eq!(rows[1]["checks"][0]["sources"], json!([]));
+    assert_eq!(rows[1]["status"], "unverified");
+    assert_eq!(rows[2]["checks"][0]["reason"], "missing observation");
+    assert_eq!(rows[2]["checks"][0]["sources"], json!([2]));
+
+    let mut job = f[3]["observations"][0].clone();
+    job["source"] = json!("integration");
+    f[3]["observations"].as_array_mut().unwrap().push(job);
+    let good = run(&f, 0);
+    assert_eq!(
+        good["data"]["requirements"][2]["checks"][0]["sources"],
+        json!([2, 7])
+    );
+    assert_eq!(good["sources"][7]["index"], 5);
+    f[3]["observations"][5]["run_id"] = json!("old");
+    let stale = run(&f, 3);
+    assert_eq!(stale["data"]["requirements"][0]["status"], "pass");
+    assert_eq!(
+        stale["data"]["requirements"][2]["checks"][0]["reason"],
+        "run mismatch"
+    );
+    f[3]["observations"][5]["run_id"] = json!("demo");
+    f[3]["observations"][5]["exit_code"] = json!(7);
+    let failed = run(&f, 1);
+    let rows = &failed["data"]["requirements"];
+    assert_eq!(rows[0]["status"], "pass");
+    assert_eq!(rows[1]["status"], "fail");
+    assert_eq!(rows[1]["checks"][0]["sources"], json!([7]));
+    assert_eq!(rows[2]["checks"][0]["reason"], "nonzero exit code");
+    f[0]["requirements"].as_array_mut().unwrap().truncate(1);
+    run(&f, 0);
+    f[0]["requirements"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"D","text":"Legacy","checks":["ci"]}));
+    run(&f, 2);
+}
+
+#[test]
+fn source_selection_preserves_record_validation_and_digest_conflicts() {
+    let mut f = fixtures();
+    f[0]["requirements"][1]["required_sources"] =
+        json!({"artifact":["source-2"],"deployment":["source-3"]});
+    run(&f, 0);
+    let mut other = f[3]["observations"][2].clone();
+    other["source"] = json!("other");
+    other["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+    f[3]["observations"].as_array_mut().unwrap().push(other);
+    let conflict = run(&f, 2);
+    assert_eq!(
+        conflict["data"]["requirements"][0]["checks"][3]["reason"],
+        "conflicting artifacts"
+    );
+    f[3]["observations"][5] = f[3]["observations"][2].clone();
+    run(&f, 2);
+    f[3]["observations"][5] = json!({"check":"ci","source":"other"});
+    run(&f, 2);
+}
+
+#[test]
+fn selected_sources_reach_the_observation_limit() {
+    let mut f = fixtures();
+    let mut job = f[3]["observations"][0].clone();
+    let ids = (0..512).map(|i| i.to_string()).collect::<Vec<_>>();
+    f[0]["requirements"] =
+        json!([{"id":"A","text":"Build","checks":["ci"],"required_sources":{"ci":ids}}]);
+    f[3]["observations"] = Value::Array(
+        ids.iter()
+            .map(|id| {
+                job["source"] = json!(id);
+                job.clone()
+            })
+            .collect(),
+    );
+    run(&f, 0);
+    f[3]["observations"][511]["source"] = json!("0");
+    let duplicate = run(&f, 2);
+    assert_eq!(duplicate["data"]["requirements"][0]["status"], "unverified");
+}
+
+#[test]
+fn reject_invalid_source_selectors() {
+    for selectors in [
+        json!(null),
+        json!({}),
+        json!({"tests":["report"]}),
+        json!({"other":["job"]}),
+        json!({"http":["probe"]}),
+        json!({"ci":[]}),
+        json!({"ci":[""]}),
+        json!({"ci":["invalid id"]}),
+        json!({"ci":["job","job"]}),
+        json!({"ci":(0..513).map(|i|i.to_string()).collect::<Vec<_>>()}),
+    ] {
+        let mut f = fixtures();
+        f[0]["requirements"][1]["required_sources"] = selectors;
+        run(&f, 2);
+    }
+}
+
+#[test]
 fn reject_conflicts_keep_negatives_and_gaps() {
     let mut f = fixtures();
     let a = f[3]["observations"].as_array_mut().unwrap();
