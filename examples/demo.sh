@@ -17,7 +17,9 @@ input=$(shasum -a 256 settings.txt | cut -d ' ' -f1)
 cat >cases.json <<JSON
 {"run_id":"demo","revision":"$rev","task":"test","cases":[["Shop","","ready"]]}
 JSON
-echo '<testsuite name="Shop" tests="1"><testcase name="ready"/></testsuite>' >report.xml
+runner_exit=0
+echo '<testsuite name="Shop" tests="1"><testcase name="ready"/></testsuite>' >report.xml || runner_exit=$?
+printf '{"run_id":"demo","exit":%s,"expected_exit":0,"timeout":null}\n' "$runner_exit" >runner.json
 hash=$(shasum -a 256 report.xml | cut -d ' ' -f1)
 cat >run.json <<JSON
 {"run_id":"demo","revision":"$rev","task":"test","inputs":[{"path":"settings.txt","sha256":"$input"}],
@@ -64,15 +66,15 @@ mkdir -p baseline candidate
 echo "Example" >baseline/SKILL.md
 cp baseline/SKILL.md candidate/
 agent-skills status --active candidate --base baseline >/dev/null
-cp report.xml run.json criteria.json checks.json cases.json settings.txt service/
+cp report.xml run.json criteria.json checks.json cases.json settings.txt runner.json service/
 cd service
 echo "Example" >AGENTS.md
 agent-workspace --brief >/dev/null
-../tools/agent-lock --store ../locks --owner demo run test -- agent-check --expected-cases cases.json ../audit criteria.json checks.json run.json report.xml >/dev/null
+../tools/agent-lock --store ../locks --owner demo run test -- agent-check --require-runner --runner-result runner.json --expected-cases cases.json ../audit criteria.json checks.json run.json report.xml >/dev/null
 for stage in context tests evidence; do
 	[[ $(cat "../audit/$stage.exit") == 0 ]]
 done
-(cd .. && agent-check --verify audit >/dev/null)
+(cd .. && agent-check --verify audit --require-runner >/dev/null)
 mkdir -m 700 ../session
 agent-session ../session init >/dev/null
 agent-session ../session add A Build "Package opens" 1 >/dev/null

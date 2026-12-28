@@ -138,6 +138,14 @@ fn combined_preserves_failures_even_when_waived() {
     };
     report("");
     let original = run("ok", 0);
+    assert!(String::from_utf8_lossy(&original.stderr).contains("runner result unbound"));
+    let strict = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+        .current_dir(&p)
+        .args(["--verify", "ok", "--require-runner"])
+        .output()
+        .unwrap();
+    assert_eq!(strict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("runner result is required"));
     let occupied = run("ok", 2);
     assert!(String::from_utf8_lossy(&occupied.stderr).contains("output already exists"));
     let verify = |code, reason: &str| {
@@ -149,6 +157,7 @@ fn combined_preserves_failures_even_when_waived() {
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         if code == 0 {
             assert_eq!(out.stdout, original.stdout);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("runner result unbound"));
         } else {
             assert!(out.stdout.is_empty());
             assert!(
@@ -162,6 +171,7 @@ fn combined_preserves_failures_even_when_waived() {
     assert_eq!(saved["inputs"]["checkout"], json!(repo));
     assert_eq!(saved["inputs"]["reports"], json!(["report.xml"]));
     assert!(saved["inputs"].get("expected_cases").is_none());
+    assert!(saved["inputs"].get("runner_result").is_none());
     assert_eq!(
         fs::metadata(&handoff).unwrap().permissions().mode() & 0o777,
         0o600
@@ -171,7 +181,7 @@ fn combined_preserves_failures_even_when_waived() {
         ("repo/run", "manifest"),
         ("repo/requirements", "criteria"),
         ("repo/obs", "observations"),
-        ("repo/report.xml", "reports"),
+        ("repo/report.xml", "changed report 'report.xml'"),
         ("ok/evidence.json", "evidence.json"),
         ("ok/tests.exit", "tests.exit"),
         ("ok/context.stderr", "context.stderr"),
@@ -185,8 +195,11 @@ fn combined_preserves_failures_even_when_waived() {
         fs::write(&file, bytes).unwrap();
     }
     fs::rename(repo.join("report.xml"), p.join("copy.xml")).unwrap();
-    verify(2, "missing report");
+    verify(2, "missing or unreadable report 'report.xml'");
     fs::rename(p.join("copy.xml"), repo.join("report.xml")).unwrap();
+    fs::write(repo.join("unrelated"), "private").unwrap();
+    verify(2, "checkout untracked changed");
+    fs::remove_file(repo.join("unrelated")).unwrap();
     verify(0, "");
     git(
         &repo,
@@ -250,13 +263,17 @@ fn handoff_checks_planned_cases_and_the_tested_bytes() {
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         assert_eq!(root.join(dir).join("handoff.json").exists(), code == 0);
     };
-    let verify = |code| {
+    let verify = |code, reason: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
             .current_dir(&root)
             .args(["--verify", "ok"])
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains(reason), "{out:?}");
+        assert!(!message.contains("PRIVATE") && !message.contains(root.to_str().unwrap()));
+        assert!(message.len() <= 256);
     };
     let mut cases = json!({"run_id":"job","task":"test","revision":criteria["revision"],
         "cases":[["","","a"],["","","b"]]});
@@ -277,7 +294,7 @@ fn handoff_checks_planned_cases_and_the_tested_bytes() {
     manifest["inputs"] = json!([shard("app", "old")]);
     fs::write(repo.join("run"), manifest.to_string()).unwrap();
     run("ok", 0);
-    verify(0);
+    verify(0, "");
     let result: Value =
         serde_json::from_slice(&fs::read(root.join("ok/tests.json")).unwrap()).unwrap();
     assert_eq!(result["data"]["provenance"]["input_count"], 1);
@@ -286,15 +303,16 @@ fn handoff_checks_planned_cases_and_the_tested_bytes() {
         format!("{:x}", Sha256::digest(manifest.to_string()))
     );
     assert_eq!(result["data"]["coverage"]["expected"], 1);
-    fs::write(repo.join("app"), "new").unwrap();
-    verify(2);
+    fs::write(repo.join("app"), "PRIVATE").unwrap();
+    verify(2, "changed tested input 'app'");
     run("drift", 3);
     fs::remove_file(repo.join("app")).unwrap();
+    verify(2, "missing or unreadable tested input 'app'");
     run("absent", 3);
     fs::write(repo.join("app"), "old").unwrap();
-    verify(0);
+    verify(0, "");
     fs::write(repo.join("cases"), format!("{cases}\n")).unwrap();
-    verify(2);
+    verify(2, "expected_cases changed");
     symlink("app", repo.join("link")).unwrap();
     for (name, invalid) in [
         (
@@ -310,6 +328,213 @@ fn handoff_checks_planned_cases_and_the_tested_bytes() {
         fs::write(repo.join("run"), manifest.to_string()).unwrap();
         run(name, 2);
     }
+}
+
+#[test]
+fn bind_the_runner_exit_and_original_sources_even_with_green_junit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, criteria) = checkout(&root);
+    let xml = "<testsuite><testcase name='ok'/></testsuite>";
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text));
+    let cases = json!({"run_id":"job","task":"test","revision":criteria["revision"],"cases":[["","","ok"]]});
+    let manifest = json!({"run_id":"job","task":"test","revision":criteria["revision"],
+        "reports":[{"path":"report.xml","sha256":hash(xml)}]});
+    fs::write(repo.join("report.xml"), xml).unwrap();
+    fs::write(repo.join("run"), manifest.to_string()).unwrap();
+    fs::write(repo.join("cases"), cases.to_string()).unwrap();
+    let result_file = root.join("runner.json");
+    let collect = |dir: &str, code, with_result| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-check"));
+        cmd.current_dir(&repo)
+            .args(["--require-runner", "--expected-cases", "cases"]);
+        if with_result {
+            cmd.arg("--runner-result").arg(&result_file);
+        }
+        let out = cmd
+            .arg(root.join(dir))
+            .args(["requirements", "obs", "run", "report.xml"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(root.join(dir).join("handoff.json").exists(), code == 0);
+        if code == 1 {
+            let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(summary["status"], "fail");
+            if dir == "red" {
+                assert_eq!(summary["runner"]["exit"], 42);
+            }
+        }
+    };
+    collect("unbound", 2, false);
+    collect("missing", 2, true);
+    let mut record = json!({"run_id":"job","exit":0,"expected_exit":0,"timeout":null});
+    let write = |v: &Value| fs::write(&result_file, v.to_string()).unwrap();
+    for (dir, field, value, code) in [
+        ("red", "exit", json!(42), 1),
+        ("interrupted", "exit", json!(143), 1),
+        ("timeout", "timeout", json!("execution"), 1),
+        ("expected-red", "expected_exit", json!(42), 1),
+        ("wrong-task", "run_id", json!("other"), 2),
+        ("wrong-type", "exit", json!(false), 2),
+        ("unknown", "status", json!("failed"), 2),
+        ("null", "sources", Value::Null, 2),
+        ("empty", "sources", json!([]), 2),
+        (
+            "unsafe",
+            "sources",
+            json!([{"path":"repo/report.xml","sha256":hash(xml)}]),
+            2,
+        ),
+    ] {
+        let mut bad = record.clone();
+        bad[field] = value;
+        write(&bad);
+        collect(dir, code, true);
+    }
+    let mut partial = record.clone();
+    partial.as_object_mut().unwrap().remove("timeout");
+    write(&partial);
+    collect("partial", 2, true);
+    write(&record);
+    collect("standalone", 0, true);
+    let source = root.join("summary");
+    record["sources"] = json!([{"path":"summary","sha256":hash("success")}]);
+    write(&record);
+    collect("missing-source", 2, true);
+    fs::write(&source, "success").unwrap();
+    let mut positional = record.clone();
+    positional["sources"] = json!([["summary", hash("success")]]);
+    write(&positional);
+    collect("positional", 2, true);
+    write(&record);
+    collect("ok", 0, true);
+    let copy = root.join("ok/runner-result.json");
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&result_file).unwrap());
+    let verify = |code| {
+        for args in [
+            vec!["--verify", "ok"],
+            vec!["--require-runner", "--verify", "ok"],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert_eq!(out.stdout.is_empty(), code != 0);
+        }
+    };
+    verify(0);
+    fs::write(&source, "failure").unwrap();
+    verify(2);
+    fs::write(&source, "success").unwrap();
+    fs::remove_file(&result_file).unwrap();
+    verify(2);
+    fs::write(&result_file, format!("{record}\n")).unwrap();
+    verify(2);
+    fs::copy(&result_file, &copy).unwrap();
+    verify(2);
+    write(&record);
+    verify(2);
+    fs::copy(&result_file, &copy).unwrap();
+    verify(0);
+}
+
+#[test]
+fn require_consistent_job_records_even_when_all_hashes_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, criteria) = checkout(&root);
+    let source = |file: &str, data: &str| {
+        fs::write(repo.join(file), data).unwrap();
+        json!({"path":file,"sha256":format!("{:x}", Sha256::digest(data))})
+    };
+    let xml = source("report.xml", "<testsuite><testcase name='ok'/></testsuite>");
+    let manifest =
+        json!({"run_id":"job","task":"test","revision":criteria["revision"],"reports":[xml]});
+    fs::write(repo.join("run"), manifest.to_string()).unwrap();
+    let header = "1\tsubmitted\tjob\n2\texpect_exit\t0\n3\trun_id\tjob\n";
+    let events = format!("{header}4\twait\tcapacity\n5\tstart\ttest\n6\texit\t0\n");
+    let metrics = json!({"exit":0,"expected_exit":0,"timeout":null,"execution_s":1});
+    let runner = json!({"run_id":"job","exit":0,"expected_exit":0,"timeout":null});
+    let job = |mut result: Value, rows: &str, summary: &Value| {
+        result["sources"] = json!([
+            source("events", rows),
+            source("metrics.json", &summary.to_string())
+        ]);
+        result
+    };
+    let collect = |dir: &str, flags: &[&str], result: Value, code| {
+        fs::write(repo.join("runner"), result.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+            .current_dir(&repo)
+            .args(flags)
+            .args(["--runner-result", "runner"])
+            .arg(root.join(dir))
+            .args(["requirements", "obs", "run", "report.xml"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{dir}: {out:?}");
+        assert_eq!(root.join(dir).join("handoff.json").exists(), code == 0);
+    };
+    let verify = |dir: &str, code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-check"))
+            .current_dir(&root)
+            .args(["--verify", dir, "--require-job"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    };
+    let strict = &["--require-job"];
+    collect("generic", &[], runner.clone(), 0);
+    verify("generic", 2);
+    collect("no-sources", strict, runner.clone(), 2);
+    for (name, index) in [("no-events", 0), ("no-metrics", 1)] {
+        let mut partial = job(runner.clone(), &events, &metrics);
+        partial["sources"].as_array_mut().unwrap().remove(index);
+        collect(name, strict, partial, 2);
+    }
+    let mut red = metrics.clone();
+    red["exit"] = json!(42);
+    let failed = events.replace("\texit\t0\n", "\texit\t42\n");
+    collect("contradiction", &[], job(runner.clone(), &failed, &red), 2);
+    for (dir, field, value) in [
+        ("bad-exit", "exit", json!(42)),
+        ("bad-expectation", "expected_exit", json!(42)),
+        ("bad-id", "run_id", json!("different")),
+        ("bad-timeout", "timeout", json!("execution_timeout")),
+        ("not-started", "execution_s", Value::Null),
+    ] {
+        let mut changed = metrics.clone();
+        changed[field] = value;
+        collect(dir, strict, job(runner.clone(), &events, &changed), 2);
+    }
+    for (dir, rows) in [
+        ("other-run", events.replace("run_id\tjob", "run_id\tother")),
+        (
+            "wrong-expectation",
+            events.replace("expect_exit\t0", "expect_exit\t42"),
+        ),
+        ("wrong-exit", failed),
+        ("missing-start", format!("{header}5\texit\t0\n")),
+        ("missing-exit", format!("{header}4\tstart\ttest\n")),
+        ("partial-exit", events.trim_end().to_owned()),
+        ("duplicate", format!("{events}7\texit\t0\n")),
+        (
+            "hidden-timeout",
+            events.replace("6\texit", "5\texecution_timeout\ttest\n6\texit"),
+        ),
+    ] {
+        collect(dir, strict, job(runner.clone(), &rows, &metrics), 2);
+    }
+    let timeout = json!({"run_id":"job","exit":124,"expected_exit":0,"timeout":"queue_timeout"});
+    let rows = format!("{header}4\tqueue_timeout\tcapacity\n5\texit\t124\n");
+    collect("timeout", strict, job(timeout.clone(), &rows, &timeout), 1);
+    collect("good", strict, job(runner, &events, &metrics), 0);
+    verify("good", 0);
+    fs::write(repo.join("metrics.json"), red.to_string()).unwrap();
+    verify("good", 2);
 }
 
 #[test]
