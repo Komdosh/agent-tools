@@ -189,6 +189,33 @@ fn xctest_export() {
     fs::write(p.join("x.json"), export.replace("Failed", "unknown")).unwrap();
     run(p, &["--input", "x.json"], 2);
 }
+#[test]
+fn xctest_failed_message_belongs_only_to_its_failed_case() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let read = |nodes: Value, code| {
+        let export = json!({"testNodes": nodes});
+        fs::write(dir.path().join("x.json"), export.to_string()).unwrap();
+        run(dir.path(), &["--input", "x.json"], code)
+    };
+    let message = json!({"name":"PRIVATE","nodeType":"Failure Message","result":"Failed"});
+    let mut case = json!({
+        "name":"testBusy()", "nodeType":"Test Case", "result":"Failed", "children":[message]
+    });
+    let result = read(json!([case]), 1);
+    assert_eq!(result["status"], "fail");
+    assert_eq!(result["warnings"], json!([]));
+    assert_eq!(result["data"]["total"], 1);
+    assert_eq!(result["data"]["failed"], 1);
+    assert_eq!(result["data"]["failures"][0]["name"], "testBusy()");
+
+    read(json!([message]), 2);
+    read(json!([case, message]), 2);
+    for outcome in ["Passed", "Skipped", "Expected Failure"] {
+        case["result"] = json!(outcome);
+        read(json!([case]), 2);
+    }
+}
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn unavailable_xcode() {

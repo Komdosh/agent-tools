@@ -30,7 +30,8 @@ for file in shop.xcresult shop.json; do
 	code=0
 	"$reader" --input "$file" >result.json || code=$?
 	cat result.json
-	[[ $code == 1 ]]
+	[[ $code == 1 ]] || exit 1
+	jq -e '.status == "fail" and .warnings == []' result.json
 	jq -e '.data | .total == 3 and .failed == 1 and .skipped == 1 and .passed == 1 and (.failures[0].name | contains("testBusy"))' result.json
 	! grep -q PRIVATE result.json || exit 1
 done

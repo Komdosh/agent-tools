@@ -81,9 +81,15 @@ struct TestNode {
 impl Reports<'_> {
     fn xctest(&mut self, bytes: &[u8]) -> Option<()> {
         let export: Export = serde_json::from_slice(bytes).ok()?;
-        self.visit(&export.nodes, "", &mut 0)
+        self.visit(&export.nodes, "", &mut 0, false)
     }
-    fn visit(&mut self, nodes: &[TestNode], group: &str, position: &mut usize) -> Option<()> {
+    fn visit(
+        &mut self,
+        nodes: &[TestNode],
+        group: &str,
+        position: &mut usize,
+        parent_is_failed_case: bool,
+    ) -> Option<()> {
         for node in nodes {
             let before = self.counts[1];
             let group = if node.kind == "Test Suite" {
@@ -95,7 +101,8 @@ impl Reports<'_> {
             if node.name.is_empty() {
                 return None;
             }
-            if node.kind == "Test Case" {
+            let is_case = node.kind == "Test Case";
+            if is_case {
                 let outcome = match result? {
                     "Passed" | "Expected Failure" => 0,
                     "Failed" => 1,
@@ -107,8 +114,10 @@ impl Reports<'_> {
             } else if matches!(node.kind.as_str(), "Repetition" | "Test Case Run") {
                 self.warn("XCTest repetitions require separate exports");
             }
-            self.visit(&node.children, group, position)?;
-            if result == Some("Failed") && self.counts[1] == before && node.kind != "Test Case" {
+            let failed = result == Some("Failed");
+            self.visit(&node.children, group, position, is_case && failed)?;
+            let case_message = parent_is_failed_case && node.kind == "Failure Message";
+            if failed && self.counts[1] == before && !case_message {
                 self.reject("XCTest failure without a failed case")
             }
         }
