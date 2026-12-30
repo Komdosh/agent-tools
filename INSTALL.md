@@ -38,7 +38,7 @@ Use a fresh directory. Set VERSION and HOST to the version and architecture you 
 
 ```sh
 set -e
-VERSION=v0.6.1
+VERSION=v0.6.2
 HOST=aarch64-apple-darwin
 repo=Komdosh/agent-tools
 name=agent-tools-$HOST

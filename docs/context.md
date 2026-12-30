@@ -1,6 +1,6 @@
 # Inspect a checkout
 
-Run `agent-context --path . --tools git,cargo,jq` before editing a directory. The path defaults to the current directory. Omit `--tools` to skip tool discovery. The command needs a trusted Git executable on an absolute PATH entry outside the inspected repository. It checks executable bits for requested names without launching those tools.
+Run `agent-context --path . --tools git,cargo,jq` before editing a directory. Use either `--path DIR` or its alias `--cwd DIR` once. Omit both to inspect the current directory. Omit `--tools` to skip tool discovery. The command needs a trusted Git executable on an absolute PATH entry outside the inspected repository. It checks executable bits for requested names without launching those tools.
 
 Read `data.kind` first.
 

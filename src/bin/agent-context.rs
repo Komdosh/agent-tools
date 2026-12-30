@@ -10,6 +10,7 @@ use std::{
 const TOOL: &str = "agent-context";
 const HELP: &str = "Inspect a local checkout before making changes.
 agent-context --path . --tools git,cargo,jq
+--cwd DIR is an alias for --path DIR. Specify the directory only once.
 Reads Git metadata, working files and ancestor AGENTS filenames. Checks PATH without running requested tools. Requires trusted Git for repositories. No fetch, submodule scan or host precedence resolution. Output includes absolute paths and ref names.";
 
 fn executable(name: &str, root: &Path) -> Option<PathBuf> {
@@ -198,9 +199,9 @@ fn checkout(root: &Path, data: &mut Value) -> Option<PathBuf> {
 fn main() {
     let mut path = None;
     let mut tools = None;
-    for (key, value) in args(TOOL, HELP, &["--path", "--tools"]) {
+    for (key, value) in args(TOOL, HELP, &["--path", "--cwd", "--tools"]) {
         match key.as_str() {
-            "--path" if path.is_none() => path = Some(value),
+            "--path" | "--cwd" if path.is_none() => path = Some(value),
             "--tools" if tools.is_none() => tools = Some(value),
             _ => invalid(TOOL),
         }

@@ -71,6 +71,42 @@ fn inspect(dir: &Path, tools: &str, code: i32) -> Value {
 }
 
 #[test]
+fn cwd_is_a_strict_alias_for_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(&tmp.path().join("repo"));
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agent-context"))
+            .current_dir(tmp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let full = run(&["--path", "repo"]);
+    assert!(full.status.success());
+    assert_eq!(run(&["--cwd", "repo"]), full);
+    let missing = "missing-tool-example-123";
+    let brief = run(&["--path", "repo", "--tools", missing, "--brief"]);
+    assert_eq!(brief.status.code(), Some(3));
+    assert_eq!(
+        run(&["--brief", "--tools", missing, "--cwd", "repo"]),
+        brief
+    );
+
+    for args in [
+        &["--cwd"][..],
+        &["--cwd", "--brief"],
+        &["--cwd", ""],
+        &["--cwd", "absent"],
+        &["--cwd", "repo", "--cwd", "."],
+        &["--path", "repo", "--path", "."],
+        &["--path", "repo", "--cwd", "."],
+        &["--cwd", "repo", "--path", "."],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn discovery_and_missing_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
